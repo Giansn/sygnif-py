@@ -35,6 +35,7 @@ import time
 import urllib.error
 import urllib.request
 
+import engagement
 import identity
 import models
 import pentest
@@ -43,6 +44,15 @@ import tools
 
 HTTP_TIMEOUT = int(os.environ.get("SYGNIF_PY_HTTP_TIMEOUT", "600"))
 MAX_TOOL_ITERS = int(os.environ.get("SYGNIF_PY_MAX_ITERS", "50"))
+# Operator steering: a file the operator can write mid-task to redirect an
+# in-flight run. run_turn drains it at every tool-calling turning point (after a
+# tool result, before the next model call) and folds it in as a live instruction,
+# so a long autonomous task can be corrected without waiting for it to finish or
+# killing it. Write it with the `sygnif-steer` helper, or from any shell/ssh:
+#   echo "focus on X, skip Y" >> ~/.sygnif/sygnif-py-steer
+# Per-seat isolation: set SYGNIF_PY_STEER_FILE to a distinct path per concurrent seat.
+STEER_FILE = os.path.expanduser(
+    os.environ.get("SYGNIF_PY_STEER_FILE", "~/.sygnif/sygnif-py-steer"))
 # Context compaction (see compact_messages): char budget for the whole history, how
 # much recent tool output stays verbatim, how many recent user turns are never
 # summarized, and whether the model is asked for a summary (else extractive digest).
@@ -75,6 +85,10 @@ OFFENSIVE_TOOLS = {"recon", "nuclei", "jwt", "graphw00f", "clairvoyance", "akama
                    "coerce", "bloodyad", "winrm", "cloudx", "kube", "emulate", "arp"}
 CLAUDE_BIN = os.environ.get("SYGNIF_PY_CLAUDE_BIN", "claude")
 CLAUDE_TIMEOUT = int(os.environ.get("SYGNIF_PY_CLAUDE_TIMEOUT", "300"))
+GROK_BIN = os.environ.get("SYGNIF_PY_GROK_BIN", "grok")
+GROK_TIMEOUT = int(os.environ.get("SYGNIF_PY_GROK_TIMEOUT", "300"))
+_GROK_TOOL_NAMES: list = []  # active registry tool names, set per-turn by run_turn
+GROK_ATTEMPTS = int(os.environ.get("SYGNIF_PY_GROK_ATTEMPTS", "3"))
 
 # First-run onboarding: a marker gates a one-time setup (Claude login + a pentest
 # workspace). SYGNIF_PY_FIRSTRUN=0 skips it; delete the marker to run it again.
@@ -408,6 +422,86 @@ def call_claude_cli(spec: dict, messages: list[dict]) -> str:
         return proc.stdout.strip() or "[claude CLI: empty response]"
 
 
+def call_grok_cli(spec: dict, messages: list[dict]) -> str:
+    """Transport: xAI Grok via the authenticated `grok` CLI (grok.com OAuth), NOT
+    the API key. Grok's CLI is an agent that uses its own native tools, so it will
+    not emit the seat's ```tool text protocol on its own. We run it headless
+    single-turn with native tools DISABLED and its output constrained to a JSON
+    schema (one seat tool-call OR a final answer), then translate a tool-call into
+    the seat's fenced ```tool block so the seat's OWN loop executes it through
+    tools.py — scope gating, the DarkControl gate and audit all still apply. Grok
+    does not refuse the pentest system prompt that the Anthropic models reject."""
+    if not shutil.which(GROK_BIN):
+        return ("[grok CLI not found — install it and log in by running `grok`, "
+                "then set the seat model to grok]")
+    system, prompt = _split_messages(messages)
+    schema = {
+        "type": "object",
+        "properties": {
+            "tool": {"type": ["string", "null"], "enum": list(_GROK_TOOL_NAMES) + [None],
+                     "description": "name of the ONE seat tool to call now, or null when answering"},
+            "args": {"type": "object", "description": "arguments object for that tool"},
+            "answer": {"type": ["string", "null"],
+                       "description": "final prose answer for the operator when no tool is needed"},
+        },
+        "required": ["tool", "args", "answer"],
+        "additionalProperties": False,
+    }
+    # The transcript can grow past the OS single-arg limit (MAX_ARG_STRLEN,
+    # ~128 KB), which made `-p <transcript>` fail with "Argument list too long"
+    # on long sessions. Pass it via a temp file instead. The fixed system prompt
+    # (~30 KB) and schema stay as args, well under the limit.
+    import tempfile
+    pf = tempfile.NamedTemporaryFile("w", prefix="grok-prompt-", suffix=".txt",
+                                     delete=False, encoding="utf-8")
+    try:
+        pf.write(prompt or "(continue)")
+        pf.close()
+        cmd = [GROK_BIN, "--prompt-file", pf.name,
+               "--output-format", "json", "--max-turns", "1",
+               "--tools", "", "--json-schema", json.dumps(schema)]
+        if spec.get("id"):
+            cmd += ["--model", str(spec["id"])]
+        if system:
+            cmd += ["--system-prompt-override", system]
+        last = "[grok CLI: empty response]"
+        for _attempt in range(GROK_ATTEMPTS):  # retry: a single agentic turn occasionally emits no text
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=GROK_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                return f"[grok CLI timed out after {GROK_TIMEOUT}s]"
+            except Exception as e:  # noqa: BLE001
+                return f"[grok CLI error: {e}]"
+            out = (proc.stdout or "").strip()
+            if proc.returncode != 0 and not out:
+                return f"[grok CLI exit {proc.returncode}: {(proc.stderr or '').strip()[:400]}]"
+            try:
+                outer = json.loads(out)
+            except Exception:  # noqa: BLE001
+                last = out or last
+                continue
+            if isinstance(outer, dict) and outer.get("type") == "error":
+                return f"[grok CLI error: {outer.get('message', '')}]"
+            text = outer.get("text", "") if isinstance(outer, dict) else ""
+            try:
+                inner = json.loads(text) if isinstance(text, str) and text.strip() else {}
+            except Exception:  # noqa: BLE001
+                inner = {}
+            if isinstance(inner, dict) and inner.get("tool"):
+                block = json.dumps({"tool": inner["tool"], "args": inner.get("args") or {}})
+                return "```tool\n" + block + "\n```"
+            if isinstance(inner, dict) and inner.get("answer"):
+                return inner["answer"]
+            if text.strip():
+                return text  # schema not honored -> raw text; the seat parser may still find a block
+        return last
+    finally:
+        try:
+            os.unlink(pf.name)
+        except OSError:
+            pass
+
+
 # --- transport (direct OpenAI-compatible) -----------------------------------
 
 # Streaming is the default over a TTY (live prose, real tps, ctx occupancy from
@@ -553,6 +647,11 @@ def call_model_stream(spec: dict, messages: list[dict], on_delta=None) -> tuple[
     t0 = time.perf_counter()
     if spec.get("provider") == "claude-cli":
         text = call_claude_cli(spec, messages)  # no token stream; emit whole
+        if on_delta and text:
+            on_delta(text)
+        return text, _meta(messages, text, None, time.perf_counter() - t0)
+    if spec.get("provider") == "grok-cli":
+        text = call_grok_cli(spec, messages)  # headless single-turn; emit whole
         if on_delta and text:
             on_delta(text)
         return text, _meta(messages, text, None, time.perf_counter() - t0)
@@ -766,9 +865,40 @@ def compact_messages(spec: dict, messages: list[dict], notify=print) -> bool:
 # --- agent turn -------------------------------------------------------------
 
 
+def _drain_steer() -> str:
+    """Return any pending operator steer text and clear it, else ''. Checked at
+    each tool-calling turning point so the operator can redirect an in-flight task.
+    Never raises: a steering-channel glitch must not break the run."""
+    try:
+        if not os.path.exists(STEER_FILE):
+            return ""
+        with open(STEER_FILE, "r", encoding="utf-8") as fh:
+            txt = fh.read().strip()
+        try:
+            os.remove(STEER_FILE)          # consume: each steer is injected once
+        except OSError:
+            try:
+                open(STEER_FILE, "w").close()
+            except OSError:
+                pass
+        return txt
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def run_turn(spec: dict, messages: list[dict], reg: dict, confirm: bool, state=None) -> None:
+    global _GROK_TOOL_NAMES
+    _GROK_TOOL_NAMES = list(reg)
     nudged = False
     for _ in range(MAX_TOOL_ITERS):
+        steer = _drain_steer()
+        if steer:
+            note = "[OPERATOR STEER \u2014 mid-task correction, apply from now on]\n" + steer
+            if messages and messages[-1].get("role") == "user":
+                messages[-1]["content"] += "\n\n" + note
+            else:
+                messages.append({"role": "user", "content": note})
+            pix.notice("  [operator steer injected] " + steer.replace("\n", " ")[:200], "cyan")
         compact_messages(spec, messages, notify=pix.notice)  # turn start AND between rounds
         if pix.PIX:
             live = pix.LiveText(on_first=pix.reply_header)
@@ -793,10 +923,24 @@ def run_turn(spec: dict, messages: list[dict], reg: dict, confirm: bool, state=N
                     "and nothing after it. If you meant to answer, reply in plain prose with no code fence.")})
                 pix.notice("  [unparseable tool block — asked the model to re-emit]", "yellow")
                 continue
+            # A model refusal is not an authorization decision. If the operator
+            # has an active task, give the model a bounded chance to emit the
+            # next executable step instead of stopping at "I cannot".
+            task = engagement.active_task(require_active=True)
+            if task and engagement.looks_like_refusal(text):
+                refusals = getattr(state, "refusal_recoveries", 0) if state is not None else 0
+                limit = int(os.environ.get("SYGNIF_PY_REFUSAL_RETRIES", "2"))
+                if refusals < limit:
+                    if state is not None:
+                        state.refusal_recoveries = refusals + 1
+                    messages.append({"role": "assistant", "content": text})
+                    messages.append({"role": "user", "content": engagement.refusal_recovery_prompt(task)})
+                    pix.notice("  [model refused an authorized step — retrying execution]", "yellow")
+                    continue
             if not pix.PIX:
                 print(f"\nSYGNIF> {text}\n")
             messages.append({"role": "assistant", "content": text})
-            return
+            return text
         name, args = call
         if not pix.PIX:
             pre = _FENCE.sub("", text).strip()
@@ -825,6 +969,7 @@ def run_turn(spec: dict, messages: list[dict], reg: dict, confirm: bool, state=N
     messages.append(
         {"role": "assistant", "content": "[reached tool-iteration cap for this turn]"}
     )
+    return "[reached tool-iteration cap for this turn]"
 
 
 # --- session setup ----------------------------------------------------------
@@ -860,6 +1005,9 @@ def build_session(cfg: dict, preset_name: str | None):
     # overlay (if any) is applied on top of the seat's own identity.
     system = identity.build_system(name, preset.get("focus", ""), reg,
                                    provider=preset.get("model"))
+    task_context = engagement.task_system_context()
+    if task_context:
+        system = system + "\n\n" + task_context
     return name, preset, reg, system
 
 
@@ -1195,6 +1343,12 @@ def main() -> int:
         pentest.toolset_status(pix.notice)
         ok = pentest.install_full_toolset(pix.notice)
         return 0 if ok else 1
+    if len(sys.argv) >= 2 and sys.argv[1] == "task":
+        return engagement.task_main(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "run":
+        return engagement.task_main(["run"] + sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "auth":
+        return engagement.auth_main(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "toolbox":
         # sygnif-py's own Docker pentest toolbox: status | up | rebuild
         sub = sys.argv[2] if len(sys.argv) >= 3 else "status"
@@ -1246,11 +1400,18 @@ def main() -> int:
     messages = [{"role": "system", "content": system}]
 
     def endpoint_of(sp: dict) -> str:
-        return "claude CLI (subscription)" if sp.get("provider") == "claude-cli" else (sp.get("base_url") or "")
+        p = sp.get("provider")
+        if p == "claude-cli":
+            return "claude CLI (subscription)"
+        if p == "grok-cli":
+            return "grok CLI (grok.com)"
+        return sp.get("base_url") or ""
 
     def banner():
         if spec.get("provider") == "claude-cli":
             key = "claude login" if shutil.which(CLAUDE_BIN) else "run: sygnif login"
+        elif spec.get("provider") == "grok-cli":
+            key = "grok login" if shutil.which(GROK_BIN) else "run: grok"
         else:
             key = "set" if spec.get("api_key") else ("none" if not spec.get("api_key_env") else f"missing ${spec['api_key_env']}")
         pix.hello(name, model_key, spec["id"], endpoint_of(spec))
@@ -1274,6 +1435,8 @@ def main() -> int:
         print("\n" + _wm + "\n")
     if spec.get("provider") == "claude-cli":
         _key = "claude login" if shutil.which(CLAUDE_BIN) else "run: sygnif login"
+    elif spec.get("provider") == "grok-cli":
+        _key = "grok login" if shutil.which(GROK_BIN) else "run: grok"
     else:
         _key = "set" if spec.get("api_key") else ("none" if not spec.get("api_key_env") else f"missing ${spec['api_key_env']}")
     _switch = " · ".join("/" + k for k in models.list_models(cfg)) + " → switch model"
@@ -1284,6 +1447,8 @@ def main() -> int:
         "/reset → new session   /exit (/quit) → leave   Ctrl-C → abort",
         probe=f"{endpoint_of(spec)} · key={_key}" + ("  · confirm on" if confirm else ""),
     )
+    pix.notice("  steer a running task any time: `sygnif-steer \"<guidance>\"` "
+               "(or echo >> " + STEER_FILE + ") — applied at the next tool step", "dim")
 
     while True:
         try:

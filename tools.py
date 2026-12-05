@@ -32,6 +32,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import engagement
+
 SEAT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SHELL_TIMEOUT = int(os.environ.get("SYGNIF_PY_SHELL_TIMEOUT", "120"))
@@ -51,6 +53,33 @@ CENTRE_TOKEN = os.environ.get("SYGNIF_PY_CENTRE_TOKEN", "").strip()
 COMMANDER_URL = os.environ.get("SYGNIF_PY_COMMANDER_URL", "http://127.0.0.1:9110")
 COMMANDER_TOKEN = os.environ.get("SYGNIF_PY_COMMANDER_TOKEN", "").strip()
 HTTP_TIMEOUT = int(os.environ.get("SYGNIF_PY_TOOL_HTTP_TIMEOUT", "600"))
+
+# --- DarkControl command-permission gate -----------------------------------
+# Optional pre-execution permission check. When a DarkControl agent
+# (command-permission enforcer) is installed on this host, every command that
+# flows through _run_host is offered to its policy hook first; a 'deny' verdict
+# blocks the command before it runs. The gate is a no-op when the agent binary
+# is absent, so agent-less seats (e.g. the tablet, or a box before install) are
+# unaffected and this is safe to ship ahead of installing the agent.
+#   SYGNIF_PY_DARKCONTROL          auto (default) | on | off
+#       auto = gate iff the agent binary is found; on = require it (deny-closed
+#       when the binary is missing); off = never gate.
+#   SYGNIF_PY_DARKCONTROL_BIN      explicit path to darkcontrol-agent
+#   SYGNIF_PY_DARKCONTROL_SERVICE  service slot to evaluate under (default claudecode)
+#   SYGNIF_PY_DARKCONTROL_STRICT   1 = deny-closed when the hook errors/timeouts
+#       (default 0 = allow, so a broken agent never bricks the seat)
+#   SYGNIF_PY_DARKCONTROL_ASK      how to treat an 'ask' verdict in this headless
+#       seat: deny (default) | allow
+#   SYGNIF_PY_DARKCONTROL_TIMEOUT  hook timeout seconds (default 10)
+DARKCONTROL_MODE = os.environ.get("SYGNIF_PY_DARKCONTROL", "auto").strip().lower()
+DARKCONTROL_BIN_ENV = os.environ.get("SYGNIF_PY_DARKCONTROL_BIN", "").strip()
+DARKCONTROL_SERVICE = (
+    os.environ.get("SYGNIF_PY_DARKCONTROL_SERVICE", "claudecode").strip() or "claudecode"
+)
+DARKCONTROL_STRICT = os.environ.get("SYGNIF_PY_DARKCONTROL_STRICT", "0") != "0"
+DARKCONTROL_ASK = os.environ.get("SYGNIF_PY_DARKCONTROL_ASK", "deny").strip().lower()
+DARKCONTROL_TIMEOUT = int(os.environ.get("SYGNIF_PY_DARKCONTROL_TIMEOUT", "10"))
+_DARKCONTROL_BIN = None  # cache: resolved path, or "" once we know there is none
 
 # On Windows there is no bash; fall back to the platform default shell.
 _IS_WINDOWS = os.name == "nt"
@@ -116,10 +145,113 @@ def _route_docker(command: str) -> str:
     return command  # "" local docker, or False = none anywhere
 
 
+def _darkcontrol_bin() -> str:
+    """Resolve the darkcontrol-agent binary once. Returns a path, or "" when the
+    agent is not installed or gating is off."""
+    global _DARKCONTROL_BIN
+    if _DARKCONTROL_BIN is not None:
+        return _DARKCONTROL_BIN
+    if DARKCONTROL_MODE == "off" or _IS_WINDOWS:
+        _DARKCONTROL_BIN = ""
+        return _DARKCONTROL_BIN
+    cands = [DARKCONTROL_BIN_ENV] if DARKCONTROL_BIN_ENV else [
+        "/usr/local/bin/darkcontrol-agent",
+        "/opt/darkcontrol/darkcontrol-agent",
+    ]
+    for cand in cands:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            _DARKCONTROL_BIN = cand
+            return _DARKCONTROL_BIN
+    _DARKCONTROL_BIN = ""
+    return _DARKCONTROL_BIN
+
+
+def _darkcontrol_verdict(rc: int, out: str, err: str) -> tuple[str, str]:
+    """Map a hook result to (decision, reason). Follows the Claude Code hook
+    contract: exit 0 = allow, exit 2 = block, other nonzero = the hook itself
+    errored. An explicit permissionDecision in stdout JSON (allow|deny|ask) wins
+    over the exit code."""
+    decision = None
+    reason = ""
+    s = (out or "").strip()
+    if s:
+        try:
+            d = json.loads(s)
+        except (ValueError, TypeError):
+            d = None
+        if isinstance(d, dict):
+            hso = d.get("hookSpecificOutput")
+            pd = None
+            if isinstance(hso, dict):
+                pd = hso.get("permissionDecision")
+                reason = hso.get("permissionDecisionReason", "") or reason
+            if pd is None:
+                pd = d.get("permissionDecision") or d.get("decision")
+                reason = d.get("permissionDecisionReason") or d.get("reason") or reason
+            if isinstance(pd, str):
+                pdl = pd.strip().lower()
+                if pdl == "allow":
+                    decision = "allow"
+                elif pdl in ("deny", "block"):
+                    decision = "deny"
+                elif pdl == "ask":
+                    decision = "ask"
+    if decision is None:
+        if rc == 0:
+            decision = "allow"
+        elif rc == 2:
+            decision = "deny"
+            reason = reason or (err.strip() or "blocked by DarkControl policy")
+        else:
+            if DARKCONTROL_STRICT:
+                return ("deny", f"DarkControl hook exit {rc}: {err.strip()}".rstrip())
+            return ("allow", "")
+    if decision == "ask":
+        if DARKCONTROL_ASK == "allow":
+            return ("allow", "")
+        return ("deny", reason or
+                "DarkControl policy requires interactive approval ('ask'); this seat is headless.")
+    if decision == "deny":
+        return ("deny", reason or "blocked by DarkControl policy")
+    return ("allow", "")
+
+
+def _darkcontrol_check(command: str) -> tuple[str, str]:
+    """Offer a command to the DarkControl policy hook before it runs. Returns
+    ('allow', '') to proceed or ('deny', reason) to block. A no-op ('allow') when
+    the agent is absent, unless SYGNIF_PY_DARKCONTROL=on."""
+    binp = _darkcontrol_bin()
+    if not binp:
+        if DARKCONTROL_MODE == "on":
+            return ("deny", "DarkControl required (SYGNIF_PY_DARKCONTROL=on) but the "
+                            "agent binary is not installed on this host.")
+        return ("allow", "")
+    payload = json.dumps({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "session_id": "sygnif-py",
+        "cwd": os.getcwd(),
+    })
+    try:
+        proc = subprocess.run(
+            [binp, "--hook", DARKCONTROL_SERVICE, "pre_check"],
+            input=payload, capture_output=True, text=True, timeout=DARKCONTROL_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return ("deny", "DarkControl hook timed out") if DARKCONTROL_STRICT else ("allow", "")
+    except Exception as e:  # noqa: BLE001 - a broken gate must never crash the seat
+        return ("deny", f"DarkControl hook error: {e}") if DARKCONTROL_STRICT else ("allow", "")
+    return _darkcontrol_verdict(proc.returncode, proc.stdout or "", proc.stderr or "")
+
+
 def _run_host(command: str, timeout: int) -> tuple[str, int]:
     """Run a command string on the host. Never raises. Docker-control commands are
     transparently routed to a remote host (see _docker_route) when this box has no
     local Docker, so a Docker-less seat still reaches the container stack on e14."""
+    decision, reason = _darkcontrol_check(command)
+    if decision == "deny":
+        return (f"[blocked by DarkControl policy] {reason}".rstrip(), 126)
     command = _route_docker(command)
     try:
         if _IS_WINDOWS:
@@ -597,6 +729,89 @@ def _kali_probe_present(container: str, names: list[str]) -> list[str]:
     return out.split()
 
 
+# 1c. brightdata - fetch a URL through Bright Data's Web Unlocker REST API. Where
+#     the plain web() tool gets a bot challenge, this reaches the page through Bright
+#     Data's proxy network (CAPTCHA solving, JS rendering, anti-bot bypass). Read-only
+#     collection of pages you're authorized to fetch.
+def tool_brightdata(args: dict) -> str:
+    """Fetch a URL through Bright Data's Web Unlocker (POST
+    https://api.brightdata.com/request). Needs BRIGHTDATA_API_KEY in the env and a
+    zone (BRIGHTDATA_UNLOCKER_ZONE, or pass zone=). data_format=markdown returns
+    clean markdown; data_format=screenshot saves a PNG and returns its path; search=
+    runs a Google SERP through BRIGHTDATA_SERP_ZONE."""
+    key = os.environ.get("BRIGHTDATA_API_KEY", "").strip()
+    if not key:
+        return ("brightdata: set BRIGHTDATA_API_KEY (Bright Data control panel -> "
+                "Account settings, or a zone's Overview tab). Zone via "
+                "BRIGHTDATA_UNLOCKER_ZONE or the zone= arg.")
+    url = str(args.get("url", "")).strip()
+    search = str(args.get("search", "")).strip()
+    serp = False
+    if search and not url:
+        import urllib.parse as _up
+        url = "https://www.google.com/search?" + _up.urlencode({"q": search})
+        serp = True
+    if not url:
+        return "brightdata: give a 'url' to fetch, or 'search' for a Google SERP."
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return "brightdata: 'url' must start with http:// or https://."
+    zone = str(args.get("zone", "")).strip() or os.environ.get(
+        "BRIGHTDATA_SERP_ZONE" if serp else "BRIGHTDATA_UNLOCKER_ZONE", "").strip()
+    if not zone:
+        env = "BRIGHTDATA_SERP_ZONE" if serp else "BRIGHTDATA_UNLOCKER_ZONE"
+        return f"brightdata: no zone. Set {env} or pass zone=<your zone name>."
+    fmt = str(args.get("format", "raw")).strip().lower()
+    if fmt not in ("raw", "json"):
+        fmt = "raw"
+    payload = {"zone": zone, "url": url, "format": fmt}
+    method = str(args.get("method", "")).strip().upper()
+    if method and method != "GET":
+        payload["method"] = method
+        b = args.get("body")
+        if b is not None:
+            payload["body"] = b if isinstance(b, str) else json.dumps(b)
+    country = str(args.get("country", "")).strip().lower()
+    if country:
+        payload["country"] = country
+    dfmt = str(args.get("data_format", "")).strip().lower()
+    shot = dfmt == "screenshot"
+    if dfmt in ("markdown", "screenshot"):
+        payload["data_format"] = dfmt
+    body = json.dumps(payload).encode()
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    try:
+        timeout = int(args.get("timeout", 0)) or WEB_TIMEOUT * 4
+    except (TypeError, ValueError):
+        timeout = WEB_TIMEOUT * 4
+    req = urllib.request.Request("https://api.brightdata.com/request",
+                                 data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            status = getattr(resp, "status", 200)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:1000]
+        return f"[brightdata failed: HTTP {e.code}] {detail}"
+    except Exception as e:  # noqa: BLE001
+        return f"[brightdata failed: {type(e).__name__}: {e}]"
+    if shot:
+        import time as _t
+        path = os.path.expanduser(str(args.get("out", "")).strip()
+                                  or f"~/.sygnif/brightdata-{int(_t.time())}.png")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(raw)
+        except Exception as e:  # noqa: BLE001
+            return f"[brightdata: got {len(raw)} bytes but could not save screenshot: {e}]"
+        return (f"brightdata screenshot ({len(raw)} bytes) -> {path}  "
+                f"[via zone {zone}, HTTP {status}]")
+    text = raw.decode(errors="replace")
+    head = f"brightdata GET {url} -> HTTP {status}  [zone {zone}, format {fmt}"
+    head += f", {dfmt}]" if dfmt else "]"
+    return head + "\n" + _truncate(text)
+
+
 def tool_metasploit(args: dict) -> str:
     """Drive the Metasploit Framework through its RPC daemon in the sygnif-kali
     container — structured, not screen-scraped. This is the same RPC the Kali
@@ -779,10 +994,13 @@ def tool_finding(args: dict) -> str:
         if os.path.exists(FINDINGS):
             with open(FINDINGS, encoding="utf-8") as fh:
                 n = sum(1 for _ in fh)
+        _task = engagement.active_task(require_active=False) or {}
         rec = {
             "id": n + 1,
             "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "phase": _current_phase(),
+            "task_id": _task.get("id", ""),
+            "task_validation": _task.get("validation", ""),
             "severity": severity,
             "title": title,
             "target": target,
@@ -1431,33 +1649,38 @@ def _blast_guard(args: dict, target: str) -> str | None:
 
 
 def _authz(args: dict, target: str) -> str | None:
-    """Authorization gate. Returns a refusal string, or None when cleared."""
-    if not target:
-        return "REFUSED: no 'target' given (a single host / domain / URL / interface)."
+    """Authorization gate. An active operator task is authoritative.
+
+    The model never has to repeat an authorization attestation when a task is
+    active. The central broker (run_tool) performs the same checks; this shim
+    keeps legacy wrappers aligned instead of creating a second policy.
+    """
     bg = _blast_guard(args, target)
     if bg:
         return bg
-    auth = str(args.get("authorization", "") or args.get("auth", "")).strip()
-    if len(auth) < 6:
-        return ("REFUSED: set 'authorization' — a short attestation that you are authorized to "
-                f"test '{target}' (owner / engagement / ticket). Authorized targets only; this "
-                "tool will not run without it.")
+    task = engagement.active_task(require_active=False)
+    if task:
+        d = engagement.legacy_authorize(target, task)
+        if d.get("allowed"):
+            return None
+        return engagement.denial_text(d)
+    # No task: a readable legacy SCOPE.md is enough. Only demand an attestation
+    # when there is neither a task nor any parseable scope at all.
     scoped = _scope_targets()
     nets = _scope_networks()
     if scoped or nets:
-        t = _bare_host(target)
-        ok = bool(scoped) and any(t == s or t.endswith("." + s) for s in scoped)
-        if not ok and nets:
-            try:
-                ip = ipaddress.ip_address(t)
-                ok = any(ip in n for n in nets)
-            except ValueError:
-                pass  # target is a hostname, not an IP — networks can't match it
-        if not ok:
-            in_scope = ", ".join(sorted(scoped)) if scoped else ""
-            net_s = ("; nets: " + ", ".join(str(n) for n in nets)) if nets else ""
-            return (f"REFUSED: '{t}' is not in SCOPE.md. In scope: "
-                    f"{in_scope[:200]}{net_s}. Add it to your authorized scope first.")
+        d = engagement.target_decision(
+            engagement.make_task(task_id="legacy-scope", targets=sorted(scoped) +
+                                 [str(n) for n in nets], objectives=["all"]),
+            target)
+        if not d.get("allowed"):
+            return engagement.denial_text(d)
+        return None
+    auth = str(args.get("authorization", "") or args.get("auth", "")).strip()
+    if len(auth) < 6:
+        return ("POLICY_DENIED\nreason: no_active_task\n"
+                "next: create an operator task with: sygnif task create --target "
+                + str(target) + " --activate")
     return None
 
 
@@ -4635,7 +4858,31 @@ def tool_bounty(args: dict) -> str:
     return "\n".join(lines)
 
 
+def tool_task(args: dict) -> str:
+    """Inspect the active operator task and test target membership."""
+    return engagement.tool_task(args)
+
+
+def tool_reach(args: dict) -> str:
+    """Bounded reachability checks for an authorized target."""
+    return engagement.tool_reach(args)
+
+
 BUILTIN_TOOLS: dict[str, dict] = {
+    "task": {
+        "desc": ("Inspect the active operator task, its targets, objectives and validation. "
+                 "mode=status|show|targets|check; check takes target= and reports whether the "
+                 "runtime broker considers it in scope."),
+        "args": {"mode": "status|show|targets|check", "target": "required for mode=check"},
+        "func": tool_task,
+    },
+    "reach": {
+        "desc": ("Reach an authorized target: resolve DNS, test bounded TCP ports, and make one "
+                 "small HTTP GET. Use this when connectivity is the blocker, then select a tool "
+                 "for the reachable service. Never scans a whole network."),
+        "args": {"target": "optional target from the active task", "ports": "optional comma-separated ports", "timeout": "seconds (default 3)", "http": "true|false (default true)"},
+        "func": tool_reach,
+    },
     "bounty": {
         "desc": ("Find VALUABLE bug-bounty programs from the public multi-platform "
                  "directory (Bugcrowd, HackerOne, Intigriti, YesWeHack; keyless, ~daily). "
@@ -4768,6 +5015,29 @@ BUILTIN_TOOLS: dict[str, dict] = {
             "limit": "how many results (default 10)",
         },
         "func": tool_github,
+    },
+    "brightdata": {
+        "desc": (
+            "Fetch a URL through Bright Data's Web Unlocker when the plain web() tool "
+            "gets a bot challenge: it bypasses anti-bot / CAPTCHAs and renders JS via "
+            "Bright Data's proxy network. REST API; needs BRIGHTDATA_API_KEY plus a zone "
+            "(BRIGHTDATA_UNLOCKER_ZONE or zone=). data_format=markdown for clean text, "
+            "=screenshot to save a PNG. search=<query> runs a Google SERP "
+            "(BRIGHTDATA_SERP_ZONE). Read-only collection of pages you're authorized to fetch."
+        ),
+        "args": {
+            "url": "full URL to fetch (http:// or https://)",
+            "search": "OR a query string -> Google SERP (needs BRIGHTDATA_SERP_ZONE)",
+            "zone": "Bright Data zone name (overrides the env default)",
+            "format": "raw | json (default raw)",
+            "data_format": "markdown | screenshot (optional)",
+            "country": "2-letter ISO exit country, e.g. us, gb (optional)",
+            "method": "HTTP verb for the target request (default GET)",
+            "body": "request body when method=POST",
+            "out": "screenshot output path (default ~/.sygnif/brightdata-<ts>.png)",
+            "timeout": "seconds (default web timeout x4)",
+        },
+        "func": tool_brightdata,
     },
     "kali": {
         "desc": (
@@ -5324,17 +5594,28 @@ def _load_plugins(reg: dict) -> None:
 
 
 def build_registry(tool_names: list[str]) -> dict:
-    """Return the active tool registry for a preset's tool list, plus plugins."""
+    """Return the active registry, plugins, and task-adjusted tool contracts."""
     reg = {n: dict(BUILTIN_TOOLS[n]) for n in tool_names if n in BUILTIN_TOOLS}
     _load_plugins(reg)
-    return reg
+    return engagement.prepare_registry(reg)
 
 
 def run_tool(reg: dict, name: str, args: dict) -> str:
     tool = reg.get(name)
     if not tool:
         return f"[unknown tool '{name}'. available: {', '.join(reg) or '(none)'}]"
+    args = args or {}
+    ctx = engagement.begin_tool_call(name, args)
+    decision = ctx.get("decision") or {}
+    if not decision.get("allowed", True):
+        out = engagement.denial_text(decision)
+        engagement.finish_tool_call(ctx, out)
+        return out
     try:
-        return tool["func"](args or {})
+        out = tool["func"](args)
+        engagement.finish_tool_call(ctx, out)
+        return out
     except Exception as e:  # noqa: BLE001
-        return f"[tool '{name}' raised: {e}]"
+        out = f"[tool '{name}' raised: {e}]"
+        engagement.finish_tool_call(ctx, out, error=str(e))
+        return out

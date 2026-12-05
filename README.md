@@ -149,3 +149,92 @@ The seat has real hands on your machine (`shell`, `write_file`,
 Commander is default-deny and fails closed; Centre is loopback-only without a
 token. Offensive tooling is for **authorized** testing — certified, written
 authorization, scope confined to `SCOPE.md`, no mass or critical-infra targets.
+
+## Operator task authorization (reach-first)
+
+SYGNIF py treats the operator's task as the authority, not the model's opinion and not a
+per-tool attestation string. Create the task once with the target, the objective and the
+validation that defines success. While that task is active, security tools no longer require
+the model to supply `authorization` on every call.
+
+```sh
+sygnif task create --id acme-web \
+  --target https://app.example.com \
+  --target '*.api.example.com' \
+  --exclude admin.api.example.com \
+  --objective "reach and validate the web attack surface" \
+  --validation "Reproduce every confirmed issue twice and save request/response evidence" \
+  --activate
+
+sygnif task status                         # active task, targets, objectives, validation
+sygnif task check https://api.example.com --tool nuclei
+sygnif task add-target 192.0.2.10          # narrow, auditable scope extension
+sygnif task pause / resume / complete      # operator-controlled lifecycle
+sygnif task migrate-scope ~/sygnif-pentest/SCOPE.md --id acme --activate
+```
+
+Targets are parsed structurally (exact domains, explicit wildcards, URLs with port/path,
+IPs and CIDRs); exclusions win. The old Markdown `SCOPE.md` is never modified. The task
+files live in the seat owner's `~/.sygnif/engagements/`, with the active pointer at
+`~/.sygnif/engagement-active.json`, and the execution ledger at
+`~/sygnif-pentest/engagement-audit.jsonl`.
+
+The runtime broker is the policy authority. An active task supplies authorization to the
+security tools, so the model is not asked to re-approve its own work. When the model still
+refuses or asks for authorization, the seat performs bounded recovery retries and tells it
+to emit the next executable step. Reachability is a first-class tool (`reach`) and the
+agent is instructed to continue through tool failures by retrying or choosing an available
+equivalent. Tool failures and model refusals do not silently become authorization denials.
+
+`POLICY_DENIED` is reserved for deterministic boundary conditions: no active task, an
+inactive/expired task, a target outside the task, or an explicitly excluded target. The
+message includes the exact target and the command that extends the task. Nothing outside
+the task becomes executable merely because the model asks for it.
+
+### Execute the task with SYGNIF-Py
+
+`task run` activates the task and runs it through SYGNIF-Py's own model/tool loop. The run is
+saved under `~/.sygnif/engagements/runs/` with the model, preset, turns, tool output and
+final `TASK_COMPLETE` or `TASK_BLOCKED` marker.
+
+```sh
+sygnif task run acme-web --model glm --max-turns 8
+# or create and execute in one step:
+sygnif task create --id acme-web --target https://app.example.com \
+  --objective "reach and validate the application" \
+  --validation "reproduce one confirmed issue with real evidence" \
+  --run --model glm --max-turns 8
+
+# `sygnif run ...` is a convenience alias for `sygnif task run ...`.
+```
+
+### Easy authentication
+
+GitHub uses the existing GitHub CLI login; no token is stored in the repository or task
+file:
+
+```sh
+sygnif auth github                 # web/device login, then git credential setup
+sygnif auth github --with-token    # hidden stdin prompt; never a token argument
+sygnif auth status                 # GitHub + model readiness
+```
+
+Model keys can be entered at a hidden prompt and stored with mode 0600 in the seat owner's
+`~/.sygnif/<name>.env`:
+
+```sh
+sygnif auth model                  # list model readiness
+sygnif auth model glm              # prompts for GLM_API_KEY
+sygnif auth model openrouter-free  # prompts for OPENROUTER_API_KEY
+sygnif auth model grok-api         # prompts for XAI_API_KEY
+```
+
+For the default Claude-backed models:
+
+```sh
+sygnif auth claude --install       # npm install of the official Claude CLI
+sygnif auth claude --login         # claude setup-token
+```
+
+Never pass a token as a command-line argument and never put it in `config.json`, task JSON,
+or the repository. If a token was pasted into chat, revoke/rotate it before use.

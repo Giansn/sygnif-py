@@ -18,7 +18,7 @@ SESS="${2:-$MODEL}"
 
 # The seat's own command: source the model's env file (deferred $HOME so it is
 # read at launch time), then exec the seat on that model.
-RUN="set -a; [ -f \$HOME/.sygnif/${MODEL}.env ] && . \$HOME/.sygnif/${MODEL}.env; set +a; exec ${PY} ${HERE}/seat.py --model ${MODEL}"
+RUN="set -a; [ -f \$HOME/.sygnif/${MODEL}.env ] && . \$HOME/.sygnif/${MODEL}.env; [ -f \$HOME/.sygnif/brightdata.env ] && . \$HOME/.sygnif/brightdata.env; [ -f \$HOME/.sygnif/darkcontrol.env ] && . \$HOME/.sygnif/darkcontrol.env; set +a; exec ${PY} ${HERE}/seat.py --model ${MODEL}"
 
 if [ -n "${TMUX:-}" ]; then exec bash -lc "$RUN"; fi          # already in tmux
 if command -v tmux >/dev/null 2>&1; then
