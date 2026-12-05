@@ -47,7 +47,8 @@ PROTOCOL = """How to use tools:
 - The runtime runs the tool and returns its output to you as the next message; then you continue.
 - Call one tool per step. Chain calls across steps as needed.
 - When you are done and ready to answer the operator, reply in plain prose with NO tool block.
-- If you write prose AND a tool block in the same reply, only the tool block runs; keep them separate."""
+- If you write prose AND a tool block in the same reply, only the tool block runs; keep them separate.
+- If the runtime provides native tool calling, use it; the fenced block is the compatibility fallback for text-only models."""
 
 
 def load_identity() -> dict:

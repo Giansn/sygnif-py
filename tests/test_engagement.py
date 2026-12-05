@@ -231,7 +231,8 @@ class ExecutionTests(unittest.TestCase):
         def fake_turn(spec, messages, reg, confirm, state=None):
             return "TASK_COMPLETE: local validation done"
         os.environ.pop("SYGNIF_PY_TASK", None)
-        with mock.patch.object(seat, "run_turn", side_effect=fake_turn):
+        with mock.patch.object(seat, "run_turn", side_effect=fake_turn), \
+             mock.patch.object(models, "model_status", return_value=("ready", "test")):
             run = engagement.execute_task("runme", model_key="glm", max_turns=2)
         self.assertEqual(run["status"], "complete")
         self.assertEqual(run["task_id"], "runme")
@@ -249,7 +250,8 @@ class ExecutionTests(unittest.TestCase):
             return "TASK_BLOCKED: scope boundary"
         import seat
         os.environ.pop("SYGNIF_PY_TASK", None)
-        with mock.patch.object(seat, "run_turn", side_effect=fake_turn):
+        with mock.patch.object(seat, "run_turn", side_effect=fake_turn), \
+             mock.patch.object(models, "model_status", return_value=("ready", "test")):
             run = engagement.execute_task("broker", model_key="glm", max_turns=1)
         self.assertEqual(run["status"], "blocked")
         self.assertIn("POLICY_DENIED", called[0])

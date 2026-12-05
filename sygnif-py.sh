@@ -2,7 +2,7 @@
 # sygnif-py — launch the SYGNIF py seat in a persistent tmux session.
 #
 # Usage:  sygnif-py [model] [session]
-#   model    a model key from config.json          (default: glm)
+#   model    a model key from config.json          (default: ergo — Amazon Bedrock, since 2026-12-06)
 #   session  tmux session name                      (default: the model name)
 #
 # Sources ~/.sygnif/<model>.env if present (e.g. ~/.sygnif/glm.env) so the
@@ -13,7 +13,7 @@
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="${SYGNIF_PY_PYTHON:-python3}"
-MODEL="${1:-glm}"
+MODEL="${1:-ergo}"
 SESS="${2:-$MODEL}"
 
 # The seat's own command: source the model's env file (deferred $HOME so it is

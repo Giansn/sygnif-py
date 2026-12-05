@@ -40,6 +40,12 @@ try {
 
     New-Item -ItemType Directory -Force -Path $homeDir | Out-Null
     Expand-Archive -Path $target -DestinationPath $homeDir -Force
+    if (-not (Test-Path (Join-Path $homeDir "toolspec.py"))) { Die "package looks incomplete (no toolspec.py in $HOME_DIR)." }
+    if (-not (Test-Path (Join-Path $homeDir "advanced_tools.py"))) { Die "package looks incomplete (no advanced_tools.py in $HOME_DIR)." }
+    if (-not (Test-Path (Join-Path $homeDir "mcp_bridge.py"))) { Die "package looks incomplete (no mcp_bridge.py in $HOME_DIR)." }
+    if (-not (Test-Path (Join-Path $homeDir "deep_workflows.py"))) { Die "package looks incomplete (no deep_workflows.py in $HOME_DIR)." }
+    if (-not (Test-Path (Join-Path $homeDir "browser_workflows.py"))) { Die "package looks incomplete (no browser_workflows.py in $HOME_DIR)." }
+    if (-not (Test-Path (Join-Path $homeDir "coherence.py"))) { Die "package looks incomplete (no coherence.py in $HOME_DIR)." }
     if (-not (Test-Path (Join-Path $homeDir "seat.py"))) { Die "package looks incomplete (no seat.py in $homeDir)." }
     if (-not (Test-Path (Join-Path $homeDir "engagement.py"))) { Die "package looks incomplete (no engagement.py in $homeDir)." }
 }

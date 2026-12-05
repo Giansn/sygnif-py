@@ -45,6 +45,12 @@ tar -xzf "$TMP/$TARBALL" -C "$HOME_DIR" || die "unpack failed."
 # tarball is packed flat (files at its root), so files land directly in HOME_DIR.
 [ -f "$HOME_DIR/seat.py" ] || die "package looks incomplete (no seat.py in $HOME_DIR)."
 [ -f "$HOME_DIR/engagement.py" ] || die "package looks incomplete (no engagement.py in $HOME_DIR)."
+[ -f "$HOME_DIR/toolspec.py" ] || die "package looks incomplete (no toolspec.py in $HOME_DIR)."
+[ -f "$HOME_DIR/advanced_tools.py" ] || die "package looks incomplete (no advanced_tools.py in $HOME_DIR)."
+[ -f "$HOME_DIR/mcp_bridge.py" ] || die "package looks incomplete (no mcp_bridge.py in $HOME_DIR)."
+[ -f "$HOME_DIR/deep_workflows.py" ] || die "package looks incomplete (no deep_workflows.py in $HOME_DIR)."
+[ -f "$HOME_DIR/browser_workflows.py" ] || die "package looks incomplete (no browser_workflows.py in $HOME_DIR)."
+[ -f "$HOME_DIR/coherence.py" ] || die "package looks incomplete (no coherence.py in $HOME_DIR)."
 chmod +x "$HOME_DIR/sygnif.sh" "$HOME_DIR/sygnif-py.sh" "$HOME_DIR/nexus.sh" "$HOME_DIR/sygnif-centre.sh" "$HOME_DIR/sygnif-commander.sh" "$HOME_DIR/sygnif-desk.sh" "$HOME_DIR/sygnif-nexus.sh" 2>/dev/null || true
 
 # --- launchers on PATH ------------------------------------------------------

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# sygnif-steer — inject a mid-task steering message into a running sygnif-py seat.
+# The seat picks it up at its next tool-calling turning point (after a tool result,
+# before the next model call) and folds it in as a live instruction.
+#   sygnif-steer "focus on the DB host, skip the web app"
+# Target a specific seat by exporting SYGNIF_PY_STEER_FILE to that seat's path.
+set -u
+F="${SYGNIF_PY_STEER_FILE:-$HOME/.sygnif/sygnif-py-steer}"
+mkdir -p "$(dirname "$F")"
+if [ "$#" -eq 0 ]; then
+  echo "usage: sygnif-steer \"<guidance to inject into the running task>\"" >&2
+  exit 2
+fi
+printf '%s\n' "$*" >> "$F"
+echo "steer queued -> $F"

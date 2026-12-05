@@ -35,12 +35,14 @@ import time
 import urllib.error
 import urllib.request
 
+import conformance
 import engagement
 import identity
 import models
 import pentest
 import pix
 import tools
+import toolspec
 
 HTTP_TIMEOUT = int(os.environ.get("SYGNIF_PY_HTTP_TIMEOUT", "600"))
 MAX_TOOL_ITERS = int(os.environ.get("SYGNIF_PY_MAX_ITERS", "50"))
@@ -533,30 +535,58 @@ def _meta(messages: list[dict], text: str, usage: dict | None, elapsed: float) -
 
 def _http_messages(messages: list[dict]) -> list[dict]:
     """Normalise messages for OpenAI-compatible /chat/completions endpoints.
-    The seat drives tools through a TEXT protocol (a tool call is JSON in the
-    assistant's text; the result comes back as a role:tool message), so there is
-    never a native `tool_calls` field. Strict endpoints (api.openai.com) reject a
-    role:tool message that does not answer a preceding tool_calls, so fold each
-    tool result into a plain user turn. Lenient providers see the same content."""
+
+    Text-protocol tool results are folded into user turns because strict
+    endpoints reject a role:tool message that does not answer a native
+    tool_calls. Native tool-call turns keep their tool_calls/tool_call_id so
+    providers that support native tool use see a valid conversation.
+    """
     out = []
     for m in messages:
-        if m.get("role") == "tool":
-            name = m.get("name", "")
-            label = f"Tool({name}) result:" if name else "Tool result:"
-            out.append({"role": "user", "content": f"{label}\n{m.get('content') or ''}"})
+        role = m.get("role")
+        if role == "tool":
+            if m.get("tool_call_id"):
+                out.append(m)
+            else:
+                name = m.get("name", "")
+                label = f"Tool({name}) result:" if name else "Tool result:"
+                out.append({"role": "user", "content": f"{label}\n{m.get('content') or ''}"})
+        elif role == "assistant" and m.get("tool_calls"):
+            out.append({"role": "assistant", "content": m.get("content") or "",
+                        "tool_calls": m.get("tool_calls")})
         else:
             out.append(m)
     return out
 
 
-def _post_chat(spec: dict, messages: list[dict], t0: float) -> tuple[str, dict]:
+def _native_tools_payload(spec: dict, reg: dict | None) -> list:
+    if not reg or not spec.get("native_tools"):
+        return []
+    try:
+        return [toolspec.openai_tool(n, reg[n]) for n in sorted(reg)]
+    except Exception:
+        return []
+
+
+def _post_chat(spec: dict, messages: list[dict], t0: float, reg: dict | None = None) -> tuple[str, dict]:
     """One non-streaming POST. Returns (text, meta); errors come back as text."""
     url = spec["base_url"].rstrip("/") + "/chat/completions"
-    payload = json.dumps({
+    body = {
         "model": spec["id"], "messages": _http_messages(messages),
         spec.get("token_param", "max_tokens"): spec.get("max_tokens", 4096),
         "stream": False,
-    }).encode()
+    }
+    # Per-model extra request fields from config.json, e.g. Amazon Ergo's
+    # {"reasoning_effort": "medium"} — Ergo always reasons, and without an
+    # effort it can think past any output cap (2026-12-06).
+    body.update(spec.get("extra_body") or {})
+    native_tools = _native_tools_payload(spec, reg)
+    if native_tools:
+        body["tools"] = native_tools
+        body["tool_choice"] = spec.get("tool_choice", "auto")
+        if spec.get("parallel_tool_calls") is not None:
+            body["parallel_tool_calls"] = bool(spec.get("parallel_tool_calls"))
+    payload = json.dumps(body).encode()
     headers = {"Content-Type": "application/json"}
     if spec.get("api_key"):
         headers["Authorization"] = f"Bearer {spec['api_key']}"
@@ -575,26 +605,36 @@ def _post_chat(spec: dict, messages: list[dict], t0: float) -> tuple[str, dict]:
         # content may be a string, null, or an array of parts (some OpenAI-compat
         # providers) — flatten defensively so parsing never sees a non-string.
         text = _flatten_content(msg.get("content"))
-        # Prefer native tool_calls when present and the prose doesn't already carry
-        # a fenced call: a function-calling model (GLM/GPT) may put the call in
-        # tool_calls with content empty OR alongside a short narration preamble.
-        if msg.get("tool_calls") and not _FENCE.search(text or ""):
-            text = _synth_tool_text(msg["tool_calls"]) or text
+        native_calls = msg.get("tool_calls") or []
+        if native_calls:
+            text = _synth_tool_text(native_calls) or text
     except Exception:
         return (f"[endpoint: unexpected response shape: {json.dumps(data)[:500]}]",
                 _meta(messages, "", None, time.perf_counter() - t0))
-    return text, _meta(messages, text, data.get("usage"), time.perf_counter() - t0)
+    meta = _meta(messages, text, data.get("usage"), time.perf_counter() - t0)
+    if native_calls:
+        meta["native_tool_calls"] = native_calls
+    return text, meta
 
 
-def _stream_chat(spec: dict, messages: list[dict], on_delta, t0: float) -> tuple[str, dict]:
+def _stream_chat(spec: dict, messages: list[dict], on_delta, t0: float,
+                 reg: dict | None = None) -> tuple[str, dict]:
     """Streaming POST parsing SSE lines. Raises on transport/HTTP failure so the
     caller can fall back to a plain request."""
     url = spec["base_url"].rstrip("/") + "/chat/completions"
-    payload = json.dumps({
+    body = {
         "model": spec["id"], "messages": _http_messages(messages),
         spec.get("token_param", "max_tokens"): spec.get("max_tokens", 4096),
         "stream": True, "stream_options": {"include_usage": True},
-    }).encode()
+    }
+    body.update(spec.get("extra_body") or {})  # per-model extra fields (see _post_chat)
+    native_tools = _native_tools_payload(spec, reg)
+    if native_tools:
+        body["tools"] = native_tools
+        body["tool_choice"] = spec.get("tool_choice", "auto")
+        if spec.get("parallel_tool_calls") is not None:
+            body["parallel_tool_calls"] = bool(spec.get("parallel_tool_calls"))
+    payload = json.dumps(body).encode()
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
     if spec.get("api_key"):
         headers["Authorization"] = f"Bearer {spec['api_key']}"
@@ -623,7 +663,9 @@ def _stream_chat(spec: dict, messages: list[dict], on_delta, t0: float) -> tuple
                     if on_delta:
                         on_delta(piece)
                 for tc in (delta.get("tool_calls") or []):
-                    slot = tool_frag.setdefault(tc.get("index", 0), {"name": "", "args": ""})
+                    slot = tool_frag.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
+                    if tc.get("id"):
+                        slot["id"] = tc.get("id")
                     fn = tc.get("function") or {}
                     if fn.get("name"):
                         slot["name"] += fn["name"]
@@ -632,16 +674,26 @@ def _stream_chat(spec: dict, messages: list[dict], on_delta, t0: float) -> tuple
             if chunk.get("usage"):
                 usage = chunk["usage"]
     text = "".join(parts)
-    # native tool_calls -> render as a fenced block, unless the prose already
-    # carries one. Prefer the call over a bare narration preamble (GLM/GPT).
-    if tool_frag and not _FENCE.search(text):
+    native_calls = []
+    if tool_frag:
         first = tool_frag[min(tool_frag)]
         if first["name"]:
             text = _synth_tool_text([{"function": {"name": first["name"], "arguments": first["args"]}}])
-    return text, _meta(messages, text, usage, time.perf_counter() - t0)
+        for idx in sorted(tool_frag):
+            slot = tool_frag[idx]
+            native_calls.append({
+                "id": slot.get("id") or ("call_" + str(idx)),
+                "type": "function",
+                "function": {"name": slot.get("name", ""), "arguments": slot.get("args", "")},
+            })
+    meta = _meta(messages, text, usage, time.perf_counter() - t0)
+    if native_calls:
+        meta["native_tool_calls"] = native_calls
+    return text, meta
 
 
-def call_model_stream(spec: dict, messages: list[dict], on_delta=None) -> tuple[str, dict]:
+def call_model_stream(spec: dict, messages: list[dict], on_delta=None,
+                      reg: dict | None = None) -> tuple[str, dict]:
     """Model call for the REPL turn. Streams (with live on_delta) when possible,
     returning (text, meta) where meta drives the pix info line."""
     t0 = time.perf_counter()
@@ -657,10 +709,10 @@ def call_model_stream(spec: dict, messages: list[dict], on_delta=None) -> tuple[
         return text, _meta(messages, text, None, time.perf_counter() - t0)
     if on_delta is not None:
         try:
-            return _stream_chat(spec, messages, on_delta, t0)
+            return _stream_chat(spec, messages, on_delta, t0, reg=reg)
         except Exception:  # noqa: BLE001 — endpoint rejected stream; fall back
             pass
-    return _post_chat(spec, messages, t0)
+    return _post_chat(spec, messages, t0, reg=reg)
 
 
 def call_model(spec: dict, messages: list[dict]) -> str:
@@ -902,10 +954,10 @@ def run_turn(spec: dict, messages: list[dict], reg: dict, confirm: bool, state=N
         compact_messages(spec, messages, notify=pix.notice)  # turn start AND between rounds
         if pix.PIX:
             live = pix.LiveText(on_first=pix.reply_header)
-            text, meta = call_model_stream(spec, messages, live.feed)
+            text, meta = call_model_stream(spec, messages, live.feed, reg=reg)
             live.close()
         else:
-            text, meta = call_model_stream(spec, messages)
+            text, meta = call_model_stream(spec, messages, reg=reg)
         if state is not None:
             state.update(spec, meta)
         call = parse_tool_call(text, reg)
@@ -963,8 +1015,15 @@ def run_turn(spec: dict, messages: list[dict], reg: dict, confirm: bool, state=N
         else:
             preview = out  # fully visible; out is already bounded by MAX_OUTPUT
         pix.tool_end(preview, is_error=out.lstrip().startswith("[operator declined"))
-        messages.append({"role": "assistant", "content": text})
-        messages.append({"role": "tool", "name": name, "content": out})
+        assistant_msg = {"role": "assistant", "content": text}
+        native_calls = meta.get("native_tool_calls") or []
+        if native_calls:
+            assistant_msg["tool_calls"] = native_calls
+        messages.append(assistant_msg)
+        tool_msg = {"role": "tool", "name": name, "content": out}
+        if native_calls and native_calls[0].get("id"):
+            tool_msg["tool_call_id"] = native_calls[0]["id"]
+        messages.append(tool_msg)
     pix.notice("[reached tool-iteration cap; stopping this turn]", "yellow")
     messages.append(
         {"role": "assistant", "content": "[reached tool-iteration cap for this turn]"}
@@ -998,9 +1057,19 @@ class SessionState:
             self.tps = meta["tps"]
 
 
-def build_session(cfg: dict, preset_name: str | None):
+def build_session(cfg: dict, preset_name: str | None, task_text: str = "",
+                  auto_tools: bool | None = None, max_tools: int | None = None):
     name, preset = models.get_preset(cfg, preset_name)
     reg = tools.build_registry(preset.get("tools", models.DEFAULT_TOOLS))
+    # Capability-based selection keeps the buffet large without presenting
+    # every schema to every model. Explicit operator selection is preserved:
+    # auto_tools=False, or a preset that declares "auto_tools": false.
+    # Task runs pass auto_tools=False so the approved task has the full preset.
+    auto = preset.get("auto_tools", True) if auto_tools is None else bool(auto_tools)
+    if auto:
+        budget = int(max_tools or preset.get("max_tools", 28) or 28)
+        reg = conformance.select_tools(reg, task_text or preset.get("focus", ""),
+                                       max_tools=budget)
     # the preset's model key is the active provider; its per-provider identity
     # overlay (if any) is applied on top of the seat's own identity.
     system = identity.build_system(name, preset.get("focus", ""), reg,
@@ -1335,6 +1404,16 @@ def main() -> int:
         return do_login()
     if len(sys.argv) >= 2 and sys.argv[1] in ("doctor", "health", "check"):
         return do_doctor()
+    if len(sys.argv) >= 2 and sys.argv[1] == "models":
+        cfg = models.load_config()
+        for key in models.list_models(cfg):
+            card = models.model_card(cfg, key)
+            print(f"{key:<20} {card['state']:<12} native_tools={card['native_tools']} "
+                  f"ctx={card['context']} id={card['id']}" +
+                  (f" fallbacks={','.join(card['fallbacks'])}" if card["fallbacks"] else ""))
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] == "auth" and len(sys.argv) >= 3 and sys.argv[2] == "models":
+        return engagement.auth_main(["model", "--status"])
     if len(sys.argv) >= 2 and sys.argv[1] in ("update", "upgrade", "self-update"):
         return do_update()
     if len(sys.argv) >= 2 and sys.argv[1] in ("version", "--version", "-V"):
@@ -1349,6 +1428,51 @@ def main() -> int:
         return engagement.task_main(["run"] + sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "auth":
         return engagement.auth_main(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "mcp":
+        if len(sys.argv) >= 3 and sys.argv[2] == "serve":
+            import mcp_bridge
+            return mcp_bridge.server_main(sys.argv[3:])
+        if len(sys.argv) >= 3 and sys.argv[2] == "tools":
+            import mcp_bridge
+            cfg = mcp_bridge.load_mcp_config()
+            reg = tools.build_registry(list(tools.BUILTIN_TOOLS))
+            names = [n for n in reg if n.startswith("mcp_")]
+            print("external MCP tools: " + (", ".join(sorted(names)) if names else "(none)"))
+            return 0
+        print("usage: sygnif mcp serve | sygnif mcp tools", file=sys.stderr)
+        return 2
+    if len(sys.argv) >= 2 and sys.argv[1] == "conformance":
+        return conformance.conformance_main(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "coherence":
+        import coherence
+        return coherence.coherence_main(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "catalog":
+        fmt = sys.argv[2] if len(sys.argv) >= 3 else "summary"
+        print(tools.tool_tool_catalog({"format": fmt}))
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] in ("tool-health", "tools-health"):
+        print(tools.tool_tool_health({"summary": "false", "tool": " ".join(sys.argv[2:])}))
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] in ("browser-setup", "setup-browser"):
+        import browser_workflows
+        print(browser_workflows.tool_browser_setup({"install_browser": "true"}))
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] in ("bootstrap", "runtime"):
+        import deep_workflows
+        action = sys.argv[2] if len(sys.argv) >= 3 else "status"
+        print(deep_workflows.tool_runtime_bootstrap({"action": action}))
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] in ("ssrf-playbook", "ssrf"):
+        import deep_workflows
+        section = sys.argv[2] if len(sys.argv) >= 3 else "all"
+        print(deep_workflows.tool_ssrf_playbook({"section": section}))
+        return 0
+    if len(sys.argv) >= 2 and sys.argv[1] == "ci-pipeline":
+        import deep_workflows
+        action = sys.argv[2] if len(sys.argv) >= 3 else "list"
+        print(deep_workflows.tool_ci_pipeline({"action": action,
+                                               "name": sys.argv[3] if len(sys.argv) >= 4 else ""}))
+        return 0
     if len(sys.argv) >= 2 and sys.argv[1] == "toolbox":
         # sygnif-py's own Docker pentest toolbox: status | up | rebuild
         sub = sys.argv[2] if len(sys.argv) >= 3 else "status"
@@ -1385,10 +1509,17 @@ def main() -> int:
 
     confirm = a.confirm or os.environ.get("SYGNIF_PY_CONFIRM") == "1"
     cfg = models.load_config()
-    name, preset, reg, system = build_session(cfg, a.preset)
+    name, preset, reg, system = build_session(cfg, a.preset,
+                                               task_text=" ".join(a.prompt) if a.prompt else "")
     model_key = a.model or preset.get("model")
     try:
-        spec = models.resolve_model(cfg, model_key)
+        if os.environ.get("SYGNIF_PY_ALLOW_MODEL_FALLBACK", "0") == "1" and not a.model:
+            model_key, spec, used_fallback = models.resolve_model_with_fallback(
+                cfg, model_key, allow_fallback=True)
+            if used_fallback:
+                pix.notice(f"[sygnif-py] model fallback -> {model_key}", "yellow")
+        else:
+            spec = models.resolve_model(cfg, model_key)
     except ValueError as e:
         pix.notice(f"[sygnif-py] {e}", "red")
         sys.exit(2)
@@ -1473,13 +1604,15 @@ def main() -> int:
                 pix.notice("  /preset <name>  /model <name>  /<model>  /models  /tools  /nexus  /reset  /quit")
                 continue
             if cmd == "models":
-                # Show readiness, not just names: a user shouldn't discover a
-                # model needs a login or a key only by trying it. Mark the active.
+                # Show readiness, native tool support and fallbacks, not just names.
                 _marks = {"ready": "●", "keyless": "○", "needs-key": "!", "needs-login": "!"}
                 for _m in models.list_models(cfg):
-                    _st, _hint = models.model_status(cfg, _m)
+                    _card = models.model_card(cfg, _m)
+                    _st = _card["state"]
                     _active = "→ " if _m == model_key else "  "
-                    pix.notice(f"  {_active}{_marks.get(_st,'?')} {_m:16s} {_st:11s} {_hint}")
+                    _native = "native" if _card["native_tools"] else "text"
+                    _fb = (" fb=" + ",".join(_card["fallbacks"])) if _card["fallbacks"] else ""
+                    pix.notice(f"  {_active}{_marks.get(_st,'?')} {_m:18s} {_st:11s} {_native:6s} {_card['hint']}{_fb}")
                 continue
             if cmd == "tools":
                 for tn, ts in reg.items():
@@ -1487,7 +1620,7 @@ def main() -> int:
                 continue
             if cmd == "preset":
                 try:
-                    name, preset, reg, system = build_session(cfg, arg)
+                    name, preset, reg, system = build_session(cfg, arg, task_text="")
                     model_key = preset.get("model")
                     spec = models.resolve_model(cfg, model_key)
                     messages = [{"role": "system", "content": system}]
@@ -1499,6 +1632,9 @@ def main() -> int:
                 continue
             if cmd == "model":
                 try:
+                    # Explicit /model keeps the selected model even if its key
+                    # is missing (strict); fallback is available through the
+                    # configured task policy or `--model` startup resolution.
                     new_spec = models.resolve_model(cfg, arg)
                 except ValueError as e:
                     pix.notice(f"  [{e}]", "red")
@@ -1563,8 +1699,18 @@ def main() -> int:
             continue
         state.turns += 1
         pix.turn_separator(state.turns)
+        # Recompute the compact, task-relevant tool subset for this turn when
+        # the preset opts into auto_tools.  The full registry remains available
+        # through tool_catalog; task runs force the full preset separately.
+        turn_reg = reg
+        if preset.get("auto_tools", True):
+            try:
+                turn_reg = conformance.select_tools(
+                    reg, line, max_tools=int(preset.get("max_tools", 28) or 28))
+            except Exception:
+                turn_reg = reg
         messages.append({"role": "user", "content": line})
-        run_turn(spec, messages, reg, confirm, state)
+        run_turn(spec, messages, turn_reg, confirm, state)
     return 0
 
 

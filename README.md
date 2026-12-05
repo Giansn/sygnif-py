@@ -238,3 +238,153 @@ sygnif auth claude --login         # claude setup-token
 
 Never pass a token as a command-line argument and never put it in `config.json`, task JSON,
 or the repository. If a token was pasted into chat, revoke/rotate it before use.
+
+## Top-tier tool buffet, schemas and model conformance
+
+The registry now has **117 built-in tools across 40 capabilities**, with typed JSON
+Schema contracts and four distinct checks: registered, exposed by a preset, installed
+in the execution context, and healthy. Use:
+
+```sh
+sygnif catalog                    # capability summary
+sygnif catalog json               # full typed catalogue
+sygnif catalog openai             # OpenAI-compatible tool definitions
+sygnif catalog mcp                # MCP tool definitions
+sygnif tool-health                # installed/missing/container/service states
+sygnif conformance mock           # deterministic parser/registry conformance
+sygnif conformance select --task "test API for IDOR" --max-tools 16
+sygnif conformance live --model glm-5.4,gpt-5.4-mini --preset pentest
+```
+
+New coverage includes:
+
+- **Browser and HTTP workflows:** `browser`, `http_session`, `har`
+- **API depth:** `openapi_discover`, `api_authz_matrix` (BOLA/IDOR/BFLA
+  differentials), `schemathesis`
+- **Supply chain / DevSecOps:** `sca_scan`, `sbom`, `iac_scan`, `k8s_audit`
+- **Evidence and reporting:** `evidence` with SHA-256 verification, `cvss`,
+  `retest`, `sarif_export`
+- **Model/tool operations:** `tool_health`, `tool_catalog`, `conformance`
+- **External tools:** MCP server (`sygnif mcp serve`) and external MCP client
+  configuration at `~/.sygnif/sygnif-py-mcp.json`
+
+Capability-based selection keeps the model-facing tool set compact. The full
+buffet remains available through `tool_catalog`; task runs default to the full
+approved preset so automation does not silently lose a tool.
+
+### Model matrix
+
+The shipped configuration includes 25 model entries across OpenAI, Anthropic,
+Google, xAI, Z.ai/GLM, DeepSeek, Qwen, Mistral and Moonshot/Kimi. OpenRouter
+routes provide one-key access to current flagship families; direct z.ai and
+xAI routes remain available. Models declare `native_tools` and `fallbacks`.
+The seat preserves strict explicit selection by default. Task policy can enable
+`allow_model_fallback` to use a configured, locally ready fallback without
+silently changing a user's interactive `/model` choice.
+
+Native tool-calling is used when `native_tools=true`; text-only models keep the
+fenced-tool protocol. Both paths execute through the same broker, scope and
+audit layer. The conformance suite measures tool selection, argument fidelity,
+refusal rate and live model behavior.
+
+### MCP
+
+```sh
+sygnif mcp serve     # expose SYGNIF tools over stdio MCP
+sygnif mcp tools     # list tools imported from external MCP servers
+```
+
+External server config:
+
+```json
+{
+  "servers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path"],
+      "enabled": true,
+      "tools": ["read_file", "list_directory"]
+    }
+  }
+}
+```
+
+External tools are exposed as `mcp_<server>_<tool>` and pass through the same
+registry, schema and execution broker. A server that cannot be started is not
+silently treated as healthy.
+
+## System coherence
+
+Run `sygnif coherence` for a whole-system audit. It checks:
+
+- registry and JSON Schema integrity;
+- preset tool references, duplicates and model references;
+- model fallback references and metadata;
+- capability health and empty capability classes;
+- active task validity and target decisions;
+- Centre and Commander service health;
+- package manifest completeness;
+- README/TOOLS.md currency;
+- model authentication readiness.
+
+`sygnif coherence --json` emits the machine-readable report. The same check is
+available to agents as the `coherence` tool. Unit tests cover the implementation;
+coherence checks the running system, including services and packaging.
+
+## Runtime bootstrap and deeper workflows
+
+### Repair the runtime
+
+```sh
+sygnif bootstrap status      # Commander, Semgrep, Volatility, Playwright, containers
+sygnif bootstrap service     # install/enable the local Commander user service
+sygnif bootstrap install     # install pip-based tools + Playwright dependencies
+sygnif browser-setup         # install Playwright and Chromium in ~/.sygnif/browser
+```
+
+`runtime_bootstrap` is also a tool, so an agent can inspect and repair missing
+dependencies before selecting a tool. Container tools are checked in the
+container that actually executes them (Kali or purple), not just on the host.
+
+### Browser depth
+
+`browser_flow` runs real Playwright workflows with navigation, clicks, fills,
+selects, key presses, waits, JS evaluation, screenshots, PDF, HAR recording,
+accessibility snapshots, cookies and localStorage. Use it for JS-heavy and
+authenticated browser testing; `http_session` remains the lightweight API/HTTP
+workflow tool.
+
+### API security depth
+
+- `oauth_oidc_audit` — OIDC/OAuth/SAML discovery, PKCE, response types, JWKS,
+  token endpoint auth methods and federation metadata.
+- `api_fuzz` — stateful baseline-diff fuzzing with type/injection/traversal and
+  oversized inputs.
+- `race_test` — bounded concurrent requests for one-time/atomic operations.
+- `http_smuggling_check` — non-destructive CL.TE/TE.CL/TE.TE differential probes.
+- `graphql_audit` — introspection, GET support, batching, aliases and depth/cost
+  observations.
+
+### CI/CD supply chain
+
+- `ci_pipeline` — list/show/write/verify GitHub Actions, GitLab and local
+  security pipelines covering SAST, SCA, SBOM, IaC, container and provenance.
+- `supply_chain_audit` — lockfiles, SBOM/VEX, secret files, unpinned GitHub
+  Actions, Dockerfile hygiene and provenance artifacts.
+- `provenance_check` — SHA-256, Sigstore/cosign and SLSA verification hooks.
+
+### SSRF knowledge and workflows
+
+- `ssrf_playbook` — primitives, direct vs blind SSRF, metadata providers,
+  parser differentials, redirect/DNS-rebinding workflow, validation standards
+  and defenses.
+- `ssrf_payloads` — controlled payload families for loopback, parser
+  differentials, cloud metadata, alternate schemes, internal services and
+  callback variants.
+- `ssrf_workflow` — discover likely URL parameters, validate with baseline /
+  invalid / loopback / metadata probes, generate OOB blind tests, or produce an
+  evidence checklist.
+
+The SSRF tools are designed for authorized sinks. They emphasize controlled
+callbacks, baseline diffs, redacted evidence and safe confirmation rather than
+uncontrolled internal scanning.

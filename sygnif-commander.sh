@@ -19,6 +19,10 @@ mkdir -p "$(dirname "$ENV_FILE")"
 
 if [ -z "${SYGNIF_PY_COMMANDER_TOKEN:-}" ]; then
   if [ -f "$ENV_FILE" ]; then
+    # Accept both systemd-style KEY=value and older shell-style export files.
+    if grep -q '^export ' "$ENV_FILE" 2>/dev/null; then
+      sed -i 's/^export //' "$ENV_FILE"
+    fi
     # shellcheck disable=SC1090
     . "$ENV_FILE"
   fi
@@ -32,7 +36,7 @@ if [ -z "${SYGNIF_PY_COMMANDER_TOKEN:-}" ]; then
   fi
   export SYGNIF_PY_COMMANDER_TOKEN="$TOK"
   umask 077
-  printf 'export SYGNIF_PY_COMMANDER_TOKEN=%s\n' "$TOK" > "$ENV_FILE"
+  printf 'SYGNIF_PY_COMMANDER_TOKEN=%s\n' "$TOK" > "$ENV_FILE"
   chmod 600 "$ENV_FILE" 2>/dev/null || true
   echo "[sygnif-commander] minted a bearer token -> $ENV_FILE"
   echo "[sygnif-commander] to let a seat use the commander:  . $ENV_FILE"

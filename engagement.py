@@ -82,6 +82,13 @@ DEFAULT_POLICY = {
     "continue_until_validated": True,
     "allow_exploit": True,
     "allow_destructive": False,
+    # Task execution keeps the full preset unless the operator opts into
+    # compact capability selection for a specific task.
+    "auto_tools": False,
+    "max_tools": 28,
+    # Explicit model fallback is off by default: an interactive /model choice
+    # is strict.  A task can opt in with allow_model_fallback=true.
+    "allow_model_fallback": False,
 }
 TARGET_KEYS = (
     "target", "targets", "url", "domain", "host", "rhost", "rhosts",
@@ -90,14 +97,17 @@ TARGET_KEYS = (
 # Tools which may touch a remote target. Local-only tools remain usable without
 # an engagement; this is not a model-safety classification.
 TARGET_TOOLS = {
-    "ad", "ad_enum", "aitm", "akamai", "api_scan", "arp", "bloodyad",
+    "ad", "ad_enum", "aitm", "akamai", "api_authz_matrix", "api_scan", "arp", "bloodyad",
     "bruteforce", "c2", "cidr_scan", "clairvoyance", "cloud_audit", "cloudx",
     "coerce", "crack", "dast", "emulate", "exploit_search", "glab", "graphql",
-    "graphw00f", "intel", "kube", "metasploit", "msf", "netenum", "nuclei",
-    "osint", "portscan", "privesc", "reach", "recon", "shodan", "ssrf",
+    "graphw00f", "har", "http_session", "intel", "k8s_audit", "kube",
+    "metasploit", "msf", "netenum", "nuclei", "openapi_discover", "osint",
+    "portscan", "privesc", "reach", "recon", "schemathesis", "shodan", "ssrf",
     "ssrf_catcher", "subenum", "takeover", "tls_check", "velociraptor",
     "web", "webshot", "website", "wifi_capture", "wifi_crack", "winrm",
-    "wp_vulnscan", "wpscan",
+    "wp_vulnscan", "wpscan", "browser", "browser_flow", "oauth_oidc_audit",
+    "api_fuzz", "race_test", "http_smuggling_check", "graphql_audit",
+    "ssrf_workflow",
 }
 # These do not represent remote targets and must not be rejected just because
 # the active task only has domain/IP entries.
@@ -111,6 +121,10 @@ LOCAL_ONLY_TOOLS = {
     "detect", "dev_apply_and_test", "falco", "finding", "identity", "inventory",
     "note", "phase", "playbook", "purple", "read_file", "report", "sast",
     "secrets_scan", "shell", "sniff", "task", "trufflehog", "write_file",
+    "tool_health", "tool_catalog", "coherence", "evidence", "cvss", "retest",
+    "sarif_export", "sca_scan", "sbom", "iac_scan", "browser_setup",
+    "ssrf_playbook", "ssrf_payloads", "ci_pipeline", "supply_chain_audit",
+    "provenance_check", "runtime_bootstrap",
 }
 
 
@@ -564,7 +578,10 @@ def begin_tool_call(name: str, args: dict, force_task: bool = False) -> dict:
     args = args or {}
     task = active_task(require_active=False)
     targets = _args_targets(args)
-    needs_task = force_task or name in TARGET_TOOLS
+    # A target-capable tool with no target may still be a local/search action
+    # (for example web(query=...)).  Require a task only when there is an
+    # actual target to authorize, or when the caller explicitly forces it.
+    needs_task = force_task or (name in TARGET_TOOLS and bool(targets))
     if name in LOCAL_ONLY_TOOLS and not force_task:
         needs_task = False
     ctx = {
@@ -1030,6 +1047,9 @@ def task_main(argv=None) -> int:
     except (OSError, ValueError) as e:
         print("task: " + str(e), file=sys.stderr)
         return 2
+    except Exception as e:
+        print("task: execution failed: " + str(e), file=sys.stderr)
+        return 1
     ap.print_help()
     return 2
 
@@ -1162,6 +1182,12 @@ def _save_run(run: dict) -> Path:
     return path
 
 
+def _is_model_transport_error(text: str) -> bool:
+    low = str(text or "").strip().lower()
+    return low.startswith(("[endpoint error:", "[endpoint http", "[claude cli not found",
+                           "[grok cli not found", "[claude cli error", "[grok cli error"))
+
+
 def execute_task(task_id: str = "", model_key: str = "", preset_name: str = "",
                  extra_prompt: str = "", max_turns: int = 4,
                  confirm: bool = False, complete: bool = False,
@@ -1190,9 +1216,36 @@ def execute_task(task_id: str = "", model_key: str = "", preset_name: str = "",
         import seat
         import tools
         cfg = models.load_config()
-        name, preset, reg, system = seat.build_session(cfg, preset_name or None)
+        # Task execution uses the full approved preset by default; a caller
+        # can still request compact selection via task policy/metadata.
+        auto_tools = bool((task.get("policy") or {}).get("auto_tools", False))
+        name, preset, reg, system = seat.build_session(
+            cfg, preset_name or None, task_text=task_prompt(task, extra_prompt),
+            auto_tools=auto_tools,
+            max_tools=int((task.get("policy") or {}).get("max_tools", 28) or 28))
         chosen = model_key or preset.get("model")
-        spec = models.resolve_model(cfg, chosen)
+        policy = task.get("policy") or {}
+        used_fallback = False
+        if not model_key and policy.get("allow_model_fallback"):
+            chosen, spec, used_fallback = models.resolve_model_with_fallback(
+                cfg, chosen, allow_fallback=True)
+            if used_fallback:
+                print(f"[sygnif-py] model fallback -> {chosen}", file=sys.stderr)
+        else:
+            spec = models.resolve_model(cfg, chosen)
+        # Fail fast when the operator chose a model that cannot run locally.
+        # This is distinct from a model refusal and avoids reporting an
+        # unconfigured endpoint as a completed task.
+        mstate, mhint = models.model_status(cfg, chosen)
+        if mstate in ("needs-key", "needs-login") and not used_fallback:
+            if mstate == "needs-key":
+                raise ValueError(
+                    f"model '{chosen}' is not ready: {mhint}. "
+                    f"Run: sygnif auth model {chosen} (or set {spec.get('api_key_env')})")
+            raise ValueError(
+                f"model '{chosen}' is not ready: {mhint}. "
+                "Run: sygnif auth claude --login, or choose a keyed model with "
+                "sygnif auth model <name>")
         state = seat.SessionState()
         state.set_model(chosen, spec)
         messages = [{"role": "system", "content": system}]
@@ -1222,6 +1275,9 @@ def execute_task(task_id: str = "", model_key: str = "", preset_name: str = "",
             run["updated_at"] = now_iso()
             _save_run(run)
             upper = reply.upper()
+            if _is_model_transport_error(reply):
+                marker = "error"
+                break
             if "TASK_COMPLETE:" in upper:
                 marker = "complete"
                 break

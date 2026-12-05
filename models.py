@@ -143,6 +143,29 @@ def resolve_model(cfg: dict, name: str, strict: bool = True) -> dict:
     return spec
 
 
+def resolve_model_with_fallback(cfg: dict, name: str, allow_fallback: bool = True):
+    """Resolve a model, optionally using its explicitly configured fallbacks.
+
+    Returns (model_key, spec, used_fallback).  An explicit user choice can set
+    allow_fallback=False to preserve the historical strict-selection contract.
+    A fallback is only used when the model declares a `fallbacks` list and the
+    preceding model is not locally ready (missing key/login).
+    """
+    primary = name or cfg.get("default_preset", "")
+    spec = resolve_model(cfg, primary)
+    state, _hint = model_status(cfg, primary)
+    if not allow_fallback or state in ("ready", "keyless"):
+        return primary, spec, False
+    models = cfg.get("models", {})
+    for candidate in spec.get("fallbacks", []) or []:
+        if candidate not in models:
+            continue
+        cstate, _ = model_status(cfg, candidate)
+        if cstate in ("ready", "keyless"):
+            return candidate, resolve_model(cfg, candidate), True
+    return primary, spec, False
+
+
 def model_status(cfg: dict, name: str) -> tuple[str, str]:
     """(state, hint) for one model, so /models and doctor can show readiness
     instead of a bare name. States: ready | needs-login | needs-key | keyless.
@@ -156,12 +179,35 @@ def model_status(cfg: dict, name: str) -> tuple[str, str]:
         # Logged-in state is only knowable by trying; treat installed CLI as ready
         # and let a real turn surface a login prompt if the token is stale.
         return "ready", "Claude subscription via claude CLI"
+    if spec.get("provider") == "grok-cli":
+        grok = os.environ.get("SYGNIF_PY_GROK_BIN", "grok")
+        if not shutil.which(grok):
+            return "needs-login", "grok CLI not installed"
+        return "ready", "Grok CLI login"
     key_env = spec.get("api_key_env")
     if key_env:
         if os.environ.get(key_env):
             return "ready", "key present in $" + key_env
         return "needs-key", "set $" + key_env
     return "keyless", "local/keyless endpoint " + (spec.get("base_url") or "")
+
+
+def model_card(cfg: dict, name: str) -> dict:
+    """Return the model's declared capabilities plus local readiness."""
+    spec = resolve_model(cfg, name)
+    state, hint = model_status(cfg, name)
+    return {
+        "key": name,
+        "id": spec.get("id"),
+        "provider": spec.get("provider") or "openai-compatible",
+        "base_url": spec.get("base_url"),
+        "context": spec.get("context"),
+        "max_tokens": spec.get("max_tokens"),
+        "native_tools": bool(spec.get("native_tools", False)),
+        "fallbacks": list(spec.get("fallbacks", []) or []),
+        "state": state,
+        "hint": hint,
+    }
 
 
 def get_preset(cfg: dict, name: str | None) -> tuple[str, dict]:

@@ -33,6 +33,14 @@ import urllib.parse
 import urllib.request
 
 import engagement
+import advanced_tools
+import browser_workflows
+import coherence
+import conformance
+import deep_workflows
+import mcp_bridge
+import toolhealth
+import toolspec
 
 SEAT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -51,7 +59,42 @@ DEV_TEST_TIMEOUT = int(os.environ.get("SYGNIF_PY_DEV_TEST_TIMEOUT", "300"))
 CENTRE_URL = os.environ.get("SYGNIF_PY_CENTRE_URL", "http://127.0.0.1:9100")
 CENTRE_TOKEN = os.environ.get("SYGNIF_PY_CENTRE_TOKEN", "").strip()
 COMMANDER_URL = os.environ.get("SYGNIF_PY_COMMANDER_URL", "http://127.0.0.1:9110")
-COMMANDER_TOKEN = os.environ.get("SYGNIF_PY_COMMANDER_TOKEN", "").strip()
+
+
+def _load_commander_token() -> str:
+    """Load the commander token from env or the seat owner's env file.
+
+    The service and the seat are the same trust domain, so requiring the
+    operator to export the token in every shell is an avoidable failure mode.
+    """
+    token = os.environ.get("SYGNIF_PY_COMMANDER_TOKEN", "").strip()
+    if token:
+        return token
+    candidates = [
+        os.environ.get("SYGNIF_PY_COMMANDER_ENV", ""),
+        str(engagement.HOME / ".sygnif" / "sygnif-py-commander.env"),
+        os.path.expanduser("~/.sygnif/sygnif-py-commander.env"),
+    ]
+    for path in candidates:
+        if not path:
+            continue
+        try:
+            for line in open(path, encoding="utf-8", errors="replace"):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if line.startswith("SYGNIF_PY_COMMANDER_TOKEN="):
+                    val = line.split("=", 1)[1].strip().strip("'").strip('"')
+                    if val:
+                        return val
+        except OSError:
+            continue
+    return ""
+
+
+COMMANDER_TOKEN = _load_commander_token()
 HTTP_TIMEOUT = int(os.environ.get("SYGNIF_PY_TOOL_HTTP_TIMEOUT", "600"))
 
 # --- DarkControl command-permission gate -----------------------------------
@@ -4102,7 +4145,7 @@ def tool_memforensics(args: dict) -> str:
         return "memforensics: give a 'file' (a memory dump). Optional plugin= (pslist|netscan|malfind|...)."
     plugin = str(args.get("plugin", "windows.pslist")).strip()
     q = shlex.quote(f); pg = shlex.quote(plugin)
-    cmd = ('V=$(command -v vol || command -v vol.py || command -v volatility3); '
+    cmd = ('V=$(command -v volatility3 || command -v vol.py || command -v vol); '
            '[ -n "$V" ] || { echo VOL_MISSING; exit 127; }; '
            '"$V" -f ' + q + " " + pg + " 2>&1 | tail -120")
     out, rc, where = _def_run(cmd, 900)
@@ -4858,6 +4901,43 @@ def tool_bounty(args: dict) -> str:
     return "\n".join(lines)
 
 
+def tool_conformance(args: dict) -> str:
+    """Cross-model tool-calling conformance and capability selection."""
+    return conformance.tool_conformance(args)
+
+
+def tool_coherence(args: dict) -> str:
+    """Whole-system coherence check: registry, schemas, presets, models, tasks,
+    services, package and docs."""
+    return coherence.tool_coherence(args)
+
+
+def tool_tool_health(args: dict) -> str:
+    """Report which registered tools are actually usable right now."""
+    return toolhealth.tool_health(args)
+
+
+def tool_tool_catalog(args: dict) -> str:
+    """Return the typed tool catalogue, optionally as MCP/OpenAI schemas."""
+    fmt = str(args.get("format", "summary") or "summary").strip().lower()
+    if fmt in ("mcp", "mcp_tools"):
+        return json.dumps([toolspec.mcp_tool(n, t) for n, t in sorted(BUILTIN_TOOLS.items())],
+                          ensure_ascii=False, indent=2)
+    if fmt in ("openai", "native"):
+        return json.dumps([toolspec.openai_tool(n, t) for n, t in sorted(BUILTIN_TOOLS.items())],
+                          ensure_ascii=False, indent=2)
+    if fmt in ("json", "full"):
+        return toolspec.to_json(toolspec.public_catalog(BUILTIN_TOOLS))
+    cat = toolspec.public_catalog(BUILTIN_TOOLS)
+    by = {}
+    for item in cat:
+        by.setdefault(item["capability"], []).append(item["name"])
+    lines = [f"tool catalog: {len(cat)} tools, {len(by)} capabilities"]
+    for cap in sorted(by):
+        lines.append(f"  {cap}: {', '.join(by[cap])}")
+    return "\n".join(lines)
+
+
 def tool_task(args: dict) -> str:
     """Inspect the active operator task and test target membership."""
     return engagement.tool_task(args)
@@ -4869,6 +4949,34 @@ def tool_reach(args: dict) -> str:
 
 
 BUILTIN_TOOLS: dict[str, dict] = {
+    "coherence": {
+        "desc": ("Run a whole-system coherence audit: registry/schema integrity, "
+                 "preset/model consistency, task broker, services, package and docs. "
+                 "Use this to verify SYGNIF py remains one coherent system."),
+        "args": {"format": "summary|json", "network": "true|false"},
+        "func": tool_coherence,
+    },
+    "conformance": {
+        "desc": ("Measure tool-calling conformance across models. mode=mock tests the "
+                 "local parser/registry; mode=select previews the compact buffet for a task; "
+                 "mode=live runs explicitly selected configured models."),
+        "args": {"mode": "mock|select|live", "model": "model key(s) for live", "preset": "preset for live", "task": "task text for select", "max_tools": "selection cap"},
+        "func": tool_conformance,
+    },
+    "tool_health": {
+        "desc": ("Check which tools are registered, exposed and actually usable. "
+                 "Returns healthy/missing_dependency/container_required/service states. "
+                 "Use this before choosing an executor, not after a tool fails."),
+        "args": {"tool": "optional comma-separated tool names", "summary": "true|false (false = full JSON)"},
+        "func": tool_tool_health,
+    },
+    "tool_catalog": {
+        "desc": ("Inspect the typed tool buffet and export JSON Schema contracts. "
+                 "format=summary|json|openai|mcp. The openai and mcp formats are "
+                 "the canonical schemas used by model adapters and MCP clients."),
+        "args": {"format": "summary|json|openai|mcp"},
+        "func": tool_tool_catalog,
+    },
     "task": {
         "desc": ("Inspect the active operator task, its targets, objectives and validation. "
                  "mode=status|show|targets|check; check takes target= and reports whether the "
@@ -5574,6 +5682,46 @@ BUILTIN_TOOLS: dict[str, dict] = {
     },
 }
 
+# Merge the advanced, standards-based tools. They are ordinary registry
+# entries, so presets, health, structured results, MCP and model adapters all
+# see exactly the same contract.
+for _name, (_fn, _desc, _args, _cap, _cat, _risk) in advanced_tools.ADVANCED_TOOL_DEFS.items():
+    BUILTIN_TOOLS[_name] = {
+        "desc": _desc,
+        "args": _args,
+        "func": _fn,
+        "capability": _cap,
+        "category": _cat,
+        "risk": _risk,
+        # Empty means "use toolhealth's built-in requirement map".  A non-empty
+        # list is an explicit override for custom/external tools.
+        "requires": [],
+        "target_arg": "url" if "url" in _args else ("target" if "target" in _args else ""),
+    }
+for _name, _fn, _desc, _args, _cap, _cat, _risk in (
+    ("browser_flow", browser_workflows.tool_browser_flow,
+     "Playwright multi-step browser workflow: navigation, click/fill/select/press, waits, JS evaluation, screenshots, PDF, HAR, accessibility snapshots, cookies and localStorage. Use for JS-heavy and authenticated browser tests.",
+     {"url": "authorized URL", "actions": "JSON list of browser actions", "profile": "optional persistent profile", "har_path": "optional HAR output", "screenshot": "optional final screenshot", "html": "optional final DOM output", "headless": "true|false", "timeout": "seconds", "save_evidence": "true|false"},
+     "browser_automation", "web", "normal"),
+    ("browser_setup", browser_workflows.tool_browser_setup,
+     "Install the local Playwright runtime and Chromium into the seat owner's ~/.sygnif/browser directory.",
+     {"install_browser": "true|false"}, "browser_runtime", "core", "normal"),
+):
+    BUILTIN_TOOLS[_name] = {"desc": _desc, "args": _args, "func": _fn,
+                            "capability": _cap, "category": _cat, "risk": _risk,
+                            "requires": [], "target_arg": "url" if "url" in _args else ""}
+for _name, (_fn, _desc, _args, _cap, _cat, _risk) in deep_workflows.DEEP_TOOL_DEFS.items():
+    BUILTIN_TOOLS[_name] = {
+        "desc": _desc,
+        "args": _args,
+        "func": _fn,
+        "capability": _cap,
+        "category": _cat,
+        "risk": _risk,
+        "requires": [],
+        "target_arg": "url" if "url" in _args else ("target" if "target" in _args else ""),
+    }
+
 
 def _load_plugins(reg: dict) -> None:
     """Let the operator extend the registry from a drop-in file."""
@@ -5593,11 +5741,35 @@ def _load_plugins(reg: dict) -> None:
             print(f"[sygnif-py] plugin {path} failed to load: {e}")
 
 
-def build_registry(tool_names: list[str]) -> dict:
-    """Return the active registry, plugins, and task-adjusted tool contracts."""
-    reg = {n: dict(BUILTIN_TOOLS[n]) for n in tool_names if n in BUILTIN_TOOLS}
+def build_registry(tool_names: list[str], include_external: bool = True) -> dict:
+    """Return an isolated active registry plus plugins and task contracts.
+
+    Deep-copy through toolspec so nested args/schema mutations (for example the
+    active-task rewrite that removes `authorization`) never leak into the global
+    registry or into another seat/session.
+    """
+    reg = {n: toolspec.normalize_tool(n, BUILTIN_TOOLS[n])
+           for n in tool_names if n in BUILTIN_TOOLS}
     _load_plugins(reg)
+    # External MCP servers are merged before task rewrites so their schemas
+    # are first-class tool contracts too.  The MCP server can disable this to
+    # avoid recursively importing itself.
+    if include_external:
+        mcp_bridge.load_external_tools(reg)
     return engagement.prepare_registry(reg)
+
+
+def run_tool_structured(reg: dict, name: str, args: dict) -> dict:
+    """Run a tool and return a structured result envelope.
+
+    The legacy run_tool() keeps returning text for compatibility; model/MCP
+    adapters use this envelope so they can distinguish policy denial, missing
+    dependency, timeout and non-zero exits without parsing prose.
+    """
+    text = run_tool(reg, name, args)
+    env = toolhealth.classify_result(name, text)
+    env["text"] = text
+    return env
 
 
 def run_tool(reg: dict, name: str, args: dict) -> str:
