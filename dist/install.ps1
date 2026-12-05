@@ -41,6 +41,7 @@ try {
     New-Item -ItemType Directory -Force -Path $homeDir | Out-Null
     Expand-Archive -Path $target -DestinationPath $homeDir -Force
     if (-not (Test-Path (Join-Path $homeDir "seat.py"))) { Die "package looks incomplete (no seat.py in $homeDir)." }
+    if (-not (Test-Path (Join-Path $homeDir "engagement.py"))) { Die "package looks incomplete (no engagement.py in $homeDir)." }
 }
 finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
