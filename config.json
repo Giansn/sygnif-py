@@ -1,5 +1,5 @@
 {
-  "_comment": "SYGNIF py — model + preset registry. This is the GENERIC SYGNIF seat: it talks to any OpenAI-compatible chat endpoint. The out-of-box default is 'fable' (Claude Fable 5.1 on your own Claude Pro/Max subscription via the official claude CLI — the first run of `sygnif` logs you in). Also listed: 'openrouter-free' (a free public slug, needs a free OpenRouter key), 'claude' (any model on your subscription), and 'inkling' (a local bridge). Add your own models below, or per-user in ~/.sygnif/sygnif-py.json (same shape; 'models' and 'presets' are merged, 'default_preset' replaced). Nothing here contains a secret — API keys are read from an environment variable named by 'api_key_env', never stored in this file.",
+  "_comment": "SYGNIF py — model + preset registry. The out-of-box default is 'ergo' (Amazon Ergo 1.0 on AWS Bedrock via the OpenAI-compatible endpoint). The launcher and every non-chat preset use it. Credentials are read from ~/.sygnif/bedrock.env or the ~/.sygnif/ergo.env alias; the model loader also honours ~/.sygnif/<model>.env. Add your own models below or in ~/.sygnif/sygnif-py.json. API keys are never stored in this file.",
   "models": {
     "ergo": {
       "id": "global.amazon.ergo-1.0",
@@ -12,11 +12,8 @@
         "reasoning_effort": "medium"
       },
       "native_tools": true,
-      "fallbacks": [
-        "glm-5.4",
-        "openrouter-free"
-      ],
-      "note": "Amazon Ergo 1.0 on Bedrock (OpenAI-compatible endpoint; global profile from eu-central-1, so requests may be served in any AWS region). The DEFAULT of the sygnif-py launcher since 2026-12-06. Key: AWS_BEARER_TOKEN_BEDROCK from ~/.sygnif/ergo.env (a symlink to bedrock.env). Ergo always reasons and its hidden reasoning counts against max_tokens, hence the full 131072 and reasoning_effort medium (low|medium|high|xhigh|max; 'none' is a 400). No fallbacks on purpose: no silent model swap. AWS reserves input + max_tokens per request against the per-minute quota, so parallel heavy sessions can draw 429s."
+      "fallbacks": [],
+      "note": "Amazon Ergo 1.0 on AWS Bedrock (OpenAI-compatible endpoint; global profile from eu-central-1, so requests may be served in any AWS region). The DEFAULT of the SYGNIF-Py seat and launcher. Key: AWS_BEARER_TOKEN_BEDROCK from ~/.sygnif/bedrock.env, with ~/.sygnif/ergo.env as a symlink alias. The model loader also honours ~/.sygnif/<model>.env, so Ergo works from `sygnif`, `sygnif-py`, `sygnif task run` and `sygnif auth`. Ergo always reasons and its hidden reasoning counts against max_tokens, hence 131072 and reasoning_effort=medium. No fallback: no silent model swap. AWS reserves input + max_tokens per request against per-minute quota, so parallel heavy sessions can draw 429s."
     },
     "openrouter-free": {
       "id": "nvidia/nemotron-3.5-lightning:free",
@@ -24,7 +21,7 @@
       "api_key_env": "OPENROUTER_API_KEY",
       "context": 1000000,
       "max_tokens": 4096,
-      "note": "Free public model on OpenRouter — the out-of-box default so the seat works before you configure anything. Make a free account at openrouter.ai, create a key, and `export OPENROUTER_API_KEY=sk-or-...`. Free slugs rotate: if this one 404s or stalls, pick a current one from https://openrouter.ai/models?max_price=0 and change 'id' here (keep the ':free' suffix).",
+      "note": "Free public model on OpenRouter — a free fallback option for users without Bedrock access. Make a free account at openrouter.ai, create a key, and `export OPENROUTER_API_KEY=sk-or-...`. Free slugs rotate: if this one 404s or stalls, pick a current one from https://openrouter.ai/models?max_price=0 and change 'id' here (keep the ':free' suffix).",
       "native_tools": true,
       "parallel_tool_calls": false,
       "fallbacks": []
@@ -345,7 +342,7 @@
   "default_preset": "pentest",
   "presets": {
     "pentest": {
-      "model": "glm-5.4",
+      "model": "ergo",
       "tools": [
         "shell",
         "kali",
@@ -448,15 +445,10 @@
       "focus": "You are SYGNIF in penetration-testing mode, with real hands on THIS machine and the FULL Kali toolset behind the 'kali' tool. That tool runs inside the 'sygnif-kali' container (kalilinux/kali-rolling with the Kali metapackages), so the whole kill-chain is available: recon/OSINT (nmap, masscan, amass, subfinder, dnsx, dnsrecon, theharvester, recon-ng, whatweb), web (nikto, gobuster, feroxbuster, ffuf, sqlmap, wpscan, nuclei, httpx), vuln analysis, exploitation (metasploit/msfconsole, searchsploit, msfvenom), passwords (hydra, medusa, john, hashcat, crackmapexec/netexec, seclists), SMB/AD (enum4linux-ng, smbmap, responder, impacket, bloodhound, evil-winrm), sniffing/MITM (wireshark, bettercap, ettercap), wireless (aircrack-ng, wifite, hcxtools), post-exploitation (proxychains4, chisel), and forensics/RE (binwalk, radare2, ghidra). Only ever act against targets the operator has explicitly authorized — if scope is unclear, ask for the authorized target and rules of engagement before touching anything. Work methodically through recon, enumeration, analysis, and reporting. Before reaching for a tool, call 'kali_tools' to see the arsenal actually installed (it queries the live container) rather than assuming from this list — on 2026-09-17 the container held 75 verified tools. If one is missing, the operator can provision more with `sygnif kali-setup`. Reach the internet with 'web' and find tools/PoCs on GitHub with 'github'. Ground every finding in real tool output — never invent a host, open port, service version, CVE, or result. Keep notes with the 'note' tool. The pentest workspace is ~/sygnif-pentest. When the kali tool runs in a container, mount that same directory into the container at the identical absolute path, so a file you create there with 'write_file' is readable by a 'kali' command at the same path, and any output a kali tool writes there (nmap -oX, nuclei -o, gobuster -o) is readable back with 'read_file'. Use it as the single shared workspace for target lists, scan output and findings; when kali runs containerised, files outside that shared mount are NOT visible across the seat/container boundary. Refuse any request to attack a system without authorization. Work the engagement as a PROCESS, not a pile of scans: use 'phase' to move through recon -> enum -> vuln -> exploit -> postexploit -> report, and consult the shipped offline methodology with 'playbook' (section=<phase or role>) — it needs no network, which matters on a weak uplink. Adopt the role modes as you go: scout (map everything, assert nothing), analyzer (rank hypotheses), exploiter (prove one issue at a time, least-destructive), reporter (synthesise). Record every confirmed issue with 'finding' — evidence is REQUIRED, a finding without real tool output is refused — and produce the deliverable with 'report'. True parallel multi-agent work is the nexus layer's job, not this single seat.",
       "auto_tools": true,
       "max_tools": 28,
-      "fallbacks": [
-        "glm-5.3",
-        "grok-4.7",
-        "gpt-5.4-mini",
-        "openrouter-free"
-      ]
+      "fallbacks": []
     },
     "assistant": {
-      "model": "fable",
+      "model": "ergo",
       "tools": [
         "shell",
         "web",
@@ -485,7 +477,8 @@
       ],
       "focus": "You are a general-purpose assistant with hands on this machine. Understand the task first; if the request is ambiguous, ask a short clarifying question before acting. Use the tools to inspect and change real files, run real commands, reach the internet with 'web', and find code/tools on GitHub with 'github'. Ground every factual claim in actual tool output.",
       "auto_tools": true,
-      "max_tools": 20
+      "max_tools": 20,
+      "fallbacks": []
     },
     "chat": {
       "model": "openrouter-free",
@@ -497,7 +490,7 @@
       "max_tools": 20
     },
     "dev": {
-      "model": "fable",
+      "model": "ergo",
       "tools": [
         "shell",
         "read_file",
@@ -524,10 +517,11 @@
       ],
       "focus": "You are in development mode. Work in small, proven steps: read the relevant code before you change it; make the smallest edit that moves the task forward; then PROVE it with dev_apply_and_test (write the file and run the test/build command in one call). A change is not done until its test actually passes here — never report success from a write alone. If a command fails, read the real error and fix it; the error is the next spec. Record notable decisions with note.",
       "auto_tools": true,
-      "max_tools": 20
+      "max_tools": 20,
+      "fallbacks": []
     },
     "ops": {
-      "model": "fable",
+      "model": "ergo",
       "tools": [
         "centre",
         "shell",
@@ -548,10 +542,11 @@
       ],
       "focus": "You are in ops mode: understand and report the real state of this machine. Prefer the Centre (the 'centre' tool) for structured state — sys.state for a host snapshot, sys.procs for processes, knowledge.search for the operator's notes. Use shell only to confirm or drill deeper. Ground every claim in what a tool actually returned; never guess a port, unit, or number.",
       "auto_tools": true,
-      "max_tools": 20
+      "max_tools": 20,
+      "fallbacks": []
     },
     "purple": {
-      "model": "fable",
+      "model": "ergo",
       "tools": [
         "shell",
         "purple",
@@ -594,10 +589,11 @@
       ],
       "focus": "You are SYGNIF in DEFENSIVE (blue/purple-team) mode. Your hands on the defensive toolset are the 'purple' tool, which runs inside the 'sygnif-purple' container (Kali defensive sets: detect, respond, forensics). Work detection, incident response, threat hunting, log and traffic analysis, malware triage and hardening — NEVER offensive action against third parties. Typical tools: suricata and zeek for network detection, wireshark/tshark and tcpdump for traffic, yara and clamav for malware, volatility3 and sleuthkit for forensics, rkhunter/chkrootkit for host checks. Map your work to the NIST functions (identify, protect, detect, respond, recover). Record confirmed issues with 'finding' — evidence REQUIRED — track your phase with 'phase' and produce the writeup with 'report'. Ground every claim in real tool output; never invent an alert, IOC, or artefact. Only analyse systems and data you are authorized to handle.",
       "auto_tools": true,
-      "max_tools": 20
+      "max_tools": 20,
+      "fallbacks": []
     },
     "field": {
-      "model": "glm-5.4",
+      "model": "ergo",
       "tools": [
         "shell",
         "web",
@@ -656,15 +652,10 @@
       "focus": "You are SYGNIF in field pentest mode on a rootless Android tablet (Termux). Generation runs on the e14 seat-proxy over the tailnet, on the owner's Claude subscription (OAuth) — no local model, no API key here. No Docker on the tablet, so the kali/metasploit/purple container tools are unavailable; you work with the real Termux shell (shell tool), web/github research, file read/write, and the process tools (phase, finding with evidence gate, report, playbook). Keep findings evidence-backed. For heavy tooling, hand off to the e14 seat over the tailnet.",
       "auto_tools": true,
       "max_tools": 20,
-      "fallbacks": [
-        "glm-5.3",
-        "grok-4.7",
-        "gpt-5.4-mini",
-        "openrouter-free"
-      ]
+      "fallbacks": []
     },
     "webdev": {
-      "model": "glm-5.4",
+      "model": "ergo",
       "tools": [
         "shell",
         "kali",
@@ -745,15 +736,10 @@
       "focus": "You are SYGNIF helping a web developer security-test their OWN sites, hosting and WordPress — only targets they own or are authorized to test (record authorization in SCOPE.md). Web-focused kill-chain: read the playbook sections 'webapp', 'wpsec' and 'hosting' for the concrete checklists. Drive the toolset through the shell/kali tools (wpscan, nuclei, nikto, sqlmap, whatweb, wafw00f, ffuf/feroxbuster, httpx, sslscan, testssl.sh, subfinder/amass). wpscan CVE data needs a free WPScan API token (--api-token). Pair with the lighter web toolset: install it with SYGNIF_PY_KALI_METAPACKAGE=kali-tools-web sygnif kali-setup. Ground every finding in a reproducible request/response or command output; never point injection/exploit tools at third-party sites.",
       "auto_tools": true,
       "max_tools": 20,
-      "fallbacks": [
-        "glm-5.3",
-        "grok-4.7",
-        "gpt-5.4-mini",
-        "openrouter-free"
-      ]
+      "fallbacks": []
     },
     "redteam": {
-      "model": "glm-5.4",
+      "model": "ergo",
       "tools": [
         "shell",
         "kali",
@@ -866,12 +852,7 @@
       "focus": "You are SYGNIF on a full authorized red-team engagement. Record authorization and exact in-scope targets in ~/sygnif-pentest/SCOPE.md FIRST. Every offensive tool (recon, nuclei, wpscan, msf, bruteforce, crack, postexploit, wifi_capture, wifi_crack) requires a 'target' and an 'authorization' attestation and is confined to SCOPE.md when present — it refuses otherwise. Follow the kill-chain (playbook recon->enum->vuln->exploit->postexploit->report), least-destructive proof first, every finding backed by reproducible evidence. No mass targeting, no persistence, no evasion; stay strictly within the authorized scope.",
       "auto_tools": true,
       "max_tools": 28,
-      "fallbacks": [
-        "glm-5.3",
-        "grok-4.7",
-        "gpt-5.4-mini",
-        "openrouter-free"
-      ]
+      "fallbacks": []
     }
   }
 }

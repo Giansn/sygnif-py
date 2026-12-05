@@ -274,13 +274,42 @@ approved preset so automation does not silently lose a tool.
 
 ### Model matrix
 
-The shipped configuration includes 25 model entries across OpenAI, Anthropic,
-Google, xAI, Z.ai/GLM, DeepSeek, Qwen, Mistral and Moonshot/Kimi. OpenRouter
-routes provide one-key access to current flagship families; direct z.ai and
-xAI routes remain available. Models declare `native_tools` and `fallbacks`.
-The seat preserves strict explicit selection by default. Task policy can enable
-`allow_model_fallback` to use a configured, locally ready fallback without
-silently changing a user's interactive `/model` choice.
+**Amazon Ergo 1.0 is the default model** for the seat and all non-chat presets.
+It runs on AWS Bedrock through the OpenAI-compatible endpoint
+`https://bedrock-runtime.eu-central-1.amazonaws.com/openai/v1` with model id
+`global.amazon.ergo-1.0` and native tool calling. The request uses
+`max_completion_tokens` plus `reasoning_effort: medium`.
+
+Ergo credentials are loaded from `~/.sygnif/bedrock.env` (the conventional
+Bedrock file) or the `~/.sygnif/ergo.env` symlink alias:
+
+```sh
+sygnif auth model ergo       # hidden prompt, writes bedrock.env + ergo.env alias
+sygnif auth status           # shows ready + key source
+sygnif --model ergo "hello"
+sygnif-py ergo               # tmux launcher, same credentials
+```
+
+The model loader reads `~/.sygnif/<model>.env` (and provider-specific files such
+as `openrouter.env`, `glm.env` and `bedrock.env`) automatically, without
+overriding an already-exported environment variable. The same loader is used by
+`sygnif`, `sygnif-py`, task execution and auth status.
+
+Transient Bedrock throttling and provider 5xx responses are retried with bounded
+exponential backoff (honoring `Retry-After`). Tune with
+`SYGNIF_PY_HTTP_RETRIES` (default 3 retries), `SYGNIF_PY_HTTP_RETRY_BASE`
+(default 1.5s) and `SYGNIF_PY_HTTP_RETRY_MAX` (default 30s). Ergo reserves the
+full output budget against the per-minute quota, so avoid many parallel heavy
+sessions.
+
+The shipped configuration includes 25 model entries across Amazon, OpenAI,
+Anthropic, Google, xAI, Z.ai/GLM, DeepSeek, Qwen, Mistral and Moonshot/Kimi.
+OpenRouter routes provide one-key access to current flagship families; direct
+z.ai and xAI routes remain available. Models declare `native_tools` and
+`fallbacks`. The seat preserves strict explicit selection by default. Task
+policy can enable `allow_model_fallback` to use a configured, locally ready
+fallback without silently changing a user's interactive `/model` choice.
+Ergo itself has no automatic fallback, by design.
 
 Native tool-calling is used when `native_tools=true`; text-only models keep the
 fenced-tool protocol. Both paths execute through the same broker, scope and

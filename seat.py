@@ -45,6 +45,10 @@ import tools
 import toolspec
 
 HTTP_TIMEOUT = int(os.environ.get("SYGNIF_PY_HTTP_TIMEOUT", "600"))
+HTTP_RETRIES = int(os.environ.get("SYGNIF_PY_HTTP_RETRIES", "3"))
+HTTP_RETRY_BASE = float(os.environ.get("SYGNIF_PY_HTTP_RETRY_BASE", "1.5"))
+HTTP_RETRY_MAX = float(os.environ.get("SYGNIF_PY_HTTP_RETRY_MAX", "30"))
+RETRYABLE_HTTP = {408, 409, 425, 429, 500, 502, 503, 504}
 MAX_TOOL_ITERS = int(os.environ.get("SYGNIF_PY_MAX_ITERS", "50"))
 # Operator steering: a file the operator can write mid-task to redirect an
 # in-flight run. run_turn drains it at every tool-calling turning point (after a
@@ -568,6 +572,47 @@ def _native_tools_payload(spec: dict, reg: dict | None) -> list:
         return []
 
 
+def _retry_delay(attempt: int, headers=None) -> float:
+    """Bounded exponential backoff, honoring Retry-After when supplied."""
+    if headers:
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+        if raw:
+            try:
+                return min(HTTP_RETRY_MAX, max(0.0, float(raw)))
+            except (TypeError, ValueError):
+                pass
+    return min(HTTP_RETRY_MAX, HTTP_RETRY_BASE * (2 ** max(0, attempt - 1)))
+
+
+def _request_with_retries(req, timeout: int, stream: bool = False):
+    """Open a request, retrying transient HTTP statuses.
+
+    Returns (response, error_text, http_code).  For non-retryable HTTP errors,
+    the body is consumed and returned as error text.  For retryable statuses the
+    body is discarded and the request is retried, so the caller never sees a
+    partial response as a valid answer.
+    """
+    last_error = ""
+    last_code = 0
+    attempts = max(1, HTTP_RETRIES + 1)
+    for attempt in range(1, attempts + 1):
+        try:
+            return urllib.request.urlopen(req, timeout=timeout), "", 0
+        except urllib.error.HTTPError as e:
+            last_code = e.code
+            body = e.read().decode(errors="replace")[:500]
+            last_error = f"[endpoint HTTP {e.code}: {body}]"
+            if e.code not in RETRYABLE_HTTP or attempt >= attempts:
+                return None, last_error, last_code
+            time.sleep(_retry_delay(attempt, getattr(e, "headers", None)))
+        except Exception as e:  # noqa: BLE001
+            last_error = f"[endpoint error: {e} — is {req.full_url} reachable?]"
+            if attempt >= attempts:
+                return None, last_error, 0
+            time.sleep(_retry_delay(attempt))
+    return None, last_error, last_code
+
+
 def _post_chat(spec: dict, messages: list[dict], t0: float, reg: dict | None = None) -> tuple[str, dict]:
     """One non-streaming POST. Returns (text, meta); errors come back as text."""
     url = spec["base_url"].rstrip("/") + "/chat/completions"
@@ -591,12 +636,12 @@ def _post_chat(spec: dict, messages: list[dict], t0: float, reg: dict | None = N
     if spec.get("api_key"):
         headers["Authorization"] = f"Bearer {spec['api_key']}"
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    resp, err, _code = _request_with_retries(req, HTTP_TIMEOUT)
+    if err:
+        return err, _meta(messages, "", None, time.perf_counter() - t0)
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        with resp:
             data = json.loads(resp.read().decode())
-    except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")[:500]
-        return f"[endpoint HTTP {e.code}: {body}]", _meta(messages, "", None, time.perf_counter() - t0)
     except Exception as e:  # noqa: BLE001
         return (f"[endpoint error: {e} — is {spec['base_url']} reachable?]",
                 _meta(messages, "", None, time.perf_counter() - t0))
@@ -642,7 +687,10 @@ def _stream_chat(spec: dict, messages: list[dict], on_delta, t0: float,
     parts: list[str] = []
     tool_frag: dict = {}   # index -> {"name","args"} accumulated native tool_calls
     usage = None
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+    resp, err, _code = _request_with_retries(req, HTTP_TIMEOUT, stream=True)
+    if err:
+        raise urllib.error.URLError(err)
+    with resp:
         for raw in resp:
             line = raw.decode("utf-8", "replace").strip()
             if not line or not line.startswith("data:"):
@@ -1513,6 +1561,7 @@ def main() -> int:
                                                task_text=" ".join(a.prompt) if a.prompt else "")
     model_key = a.model or preset.get("model")
     try:
+        models.load_model_env(model_key)
         if os.environ.get("SYGNIF_PY_ALLOW_MODEL_FALLBACK", "0") == "1" and not a.model:
             model_key, spec, used_fallback = models.resolve_model_with_fallback(
                 cfg, model_key, allow_fallback=True)
@@ -1622,6 +1671,7 @@ def main() -> int:
                 try:
                     name, preset, reg, system = build_session(cfg, arg, task_text="")
                     model_key = preset.get("model")
+                    models.load_model_env(model_key)
                     spec = models.resolve_model(cfg, model_key)
                     messages = [{"role": "system", "content": system}]
                     state.set_model(model_key, spec)
@@ -1635,6 +1685,7 @@ def main() -> int:
                     # Explicit /model keeps the selected model even if its key
                     # is missing (strict); fallback is available through the
                     # configured task policy or `--model` startup resolution.
+                    models.load_model_env(arg)
                     new_spec = models.resolve_model(cfg, arg)
                 except ValueError as e:
                     pix.notice(f"  [{e}]", "red")
@@ -1690,6 +1741,7 @@ def main() -> int:
                 continue
             if cmd in models.list_models(cfg):
                 model_key = cmd
+                models.load_model_env(model_key)
                 spec = models.resolve_model(cfg, model_key)
                 state.set_model(model_key, spec)
                 state.used = None

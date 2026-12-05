@@ -73,7 +73,7 @@ case ":$PATH:" in
      printf '        echo '\''export PATH="%s:$PATH"'\'' >> ~/.profile\n' "$BIN_DIR" ;;
 esac
 say "run the seat:      sygnif           (or: $HOME_DIR/sygnif.sh)"
-say "seat in tmux:      sygnif-py [model] (persistent session; sources ~/.sygnif/<model>.env, default model glm)"
+say "seat in tmux:      sygnif-py [model] (persistent session; sources ~/.sygnif/<model>.env, default model ergo)"
 say "the dashboard:     sygnif-desk      (chat + workflows in your browser, http://127.0.0.1:8899)"
 say "the nexus:         nexus            (labeled agent portals: picker, hub, spawn, resume)"
 say "the nexus board:   sygnif-nexus     (same portals in the browser, http://127.0.0.1:8910)"
@@ -81,7 +81,7 @@ say "the knot point:    sygnif-centre    (host state, notes, knowledge)"
 say "the hands:         sygnif-commander (sandboxed fs/exec; mints its own token)"
 say ""
 say ""
-say "FIRST RUN: type  sygnif  once. Because the default model is Claude Fable 5.1,"
+say "FIRST RUN: type  sygnif  once. Because the default model is Amazon Ergo 1.0 on AWS Bedrock,"
 say "the first launch walks you through logging in to your Claude Pro/Max subscription"
 say "(via the official claude CLI), sets up a pentest workspace at ~/sygnif-pentest,"
 say "and offers to install the Kali pentest tools it's missing (nmap, nikto, gobuster,"

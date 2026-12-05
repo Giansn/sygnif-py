@@ -1216,6 +1216,7 @@ def execute_task(task_id: str = "", model_key: str = "", preset_name: str = "",
         import seat
         import tools
         cfg = models.load_config()
+        models.load_model_env(model_key or cfg.get("presets", {}).get(preset_name or cfg.get("default_preset"), {}).get("model", ""))
         # Task execution uses the full approved preset by default; a caller
         # can still request compact selection via task policy/metadata.
         auto_tools = bool((task.get("policy") or {}).get("auto_tools", False))
@@ -1224,6 +1225,7 @@ def execute_task(task_id: str = "", model_key: str = "", preset_name: str = "",
             auto_tools=auto_tools,
             max_tools=int((task.get("policy") or {}).get("max_tools", 28) or 28))
         chosen = model_key or preset.get("model")
+        models.load_model_env(chosen)
         policy = task.get("policy") or {}
         used_fallback = False
         if not model_key and policy.get("allow_model_fallback"):
@@ -1358,7 +1360,7 @@ def auth_main(argv=None) -> int:
                     help="read a token from hidden stdin instead of browser")
     gh.add_argument("--status", action="store_true", help="show gh auth status")
     am = sub.add_parser("model", help="store a model API key in the seat owner's ~/.sygnif")
-    am.add_argument("model", nargs="?", default="", help="model key (glm, openrouter-free, grok-api)")
+    am.add_argument("model", nargs="?", default="", help="model key (ergo, glm, openrouter-free, grok-api)")
     am.add_argument("--token", action="store_true", help="read the key from hidden stdin (default)")
     am.add_argument("--status", action="store_true", help="show model readiness")
     sub.add_parser("status", help="show GitHub and model auth status")
@@ -1386,12 +1388,17 @@ def auth_main(argv=None) -> int:
         import getpass
         import models as _models
         cfg = _models.load_config()
-        if args.status or not args.model:
+        if args.status:
+            keys = [_models.list_models(cfg) and args.model] if args.model else _models.list_models(cfg)
+            for key in keys:
+                state, hint = _models.model_status(cfg, key)
+                print(f"{key:<18} {state:<12} {hint}")
+            return 0
+        if not args.model:
             for key in _models.list_models(cfg):
                 state, hint = _models.model_status(cfg, key)
                 print(f"{key:<18} {state:<12} {hint}")
-            if not args.model:
-                return 0
+            return 0
         key = args.model
         models = cfg.get("models", {})
         if key not in models:
@@ -1419,13 +1426,27 @@ def auth_main(argv=None) -> int:
                 base = base[:-len(suffix)]
                 break
         paths = [STATE_DIR / (base + ".env")]
-        # The launcher sources ~/.sygnif/<model>.env. Write the same value there
-        # too so `sygnif-py <model>` works without manual exports.
-        paths.append(STATE_DIR / (re.sub(r"[^A-Za-z0-9_.-]+", "-", key) + ".env"))
-        content = "# SYGNIF py model credential; chmod 600\nexport " + env_name + "=" + shlex.quote(token) + "\n"
+        # Bedrock's conventional file name is bedrock.env, with ergo.env as a
+        # symlink alias so both launchers and auth flows find the same key.
+        if env_name == "AWS_BEARER_TOKEN_BEDROCK":
+            paths = [STATE_DIR / "bedrock.env"]
+            paths.append(STATE_DIR / "ergo.env")
+        else:
+            paths.append(STATE_DIR / (re.sub(r"[^A-Za-z0-9_.-]+", "-", key) + ".env"))
+        content = "# SYGNIF py model credential; chmod 600\n" + env_name + "=" + shlex.quote(token) + "\n"
         for path in dict.fromkeys(str(p) for p in paths):
             path = Path(path)
             _ensure_dir(path.parent)
+            if env_name == "AWS_BEARER_TOKEN_BEDROCK" and path.name == "ergo.env":
+                # Create/refresh the symlink alias rather than a second copy.
+                try:
+                    if path.is_symlink() or path.exists():
+                        path.unlink()
+                    path.symlink_to("bedrock.env")
+                except OSError:
+                    pass
+                print("linked " + str(path) + " -> bedrock.env")
+                continue
             fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(content)

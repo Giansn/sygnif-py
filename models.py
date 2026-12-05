@@ -71,6 +71,119 @@ def _read_json(path: str):
         return None
 
 
+def _owner_home() -> str:
+    """Resolve the seat owner's home consistently with the task/state layer.
+
+    SYGNIF_PY_HOME is the installer directory in install.sh, so it must not be
+    mistaken for the home directory.  Prefer engagement.HOME, which already
+    resolves the human owner when commander runs as root.
+    """
+    try:
+        import engagement
+        return str(engagement.HOME)
+    except Exception:
+        pass
+    if os.geteuid() == 0:
+        try:
+            import pwd
+            for name in (os.environ.get("SYGNIF_PY_OWNER", "").strip(),
+                         os.environ.get("SUDO_USER", "").strip(), "g2thek"):
+                if name:
+                    try:
+                        return pwd.getpwnam(name).pw_dir
+                    except KeyError:
+                        pass
+            return pwd.getpwuid(os.stat(__file__).st_uid).pw_dir
+        except Exception:
+            pass
+    return os.path.expanduser("~")
+
+
+def load_env_file(path: str) -> dict:
+    """Parse a KEY=value or export KEY=value env file without executing it."""
+    out = {}
+    try:
+        lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            out[key] = val
+    return out
+
+
+def env_file_candidates(key_env: str = "", model_key: str = "") -> list:
+    home = _owner_home()
+    state = os.path.join(home, ".sygnif")
+    cands = []
+    explicit = os.environ.get("SYGNIF_PY_ENV_FILE", "").strip()
+    if explicit:
+        cands.append(explicit)
+    if model_key:
+        cands.append(os.path.join(state, model_key + ".env"))
+    # Well-known provider env files.
+    if key_env == "AWS_BEARER_TOKEN_BEDROCK":
+        cands.extend([os.path.join(state, "bedrock.env"),
+                      os.path.join(state, "ergo.env")])
+    elif key_env == "OPENROUTER_API_KEY":
+        cands.append(os.path.join(state, "openrouter.env"))
+    elif key_env == "GLM_API_KEY":
+        cands.append(os.path.join(state, "glm.env"))
+    elif key_env == "XAI_API_KEY":
+        cands.append(os.path.join(state, "xai.env"))
+    if key_env:
+        cands.append(os.path.join(state, key_env.lower() + ".env"))
+    # Stable de-duplication.
+    return list(dict.fromkeys(cands))
+
+
+def credential_from_file(key_env: str, model_key: str = "") -> tuple:
+    """Return (value, path) for the first env file containing key_env."""
+    for path in env_file_candidates(key_env, model_key):
+        data = load_env_file(path)
+        if data.get(key_env):
+            return data[key_env], path
+    return "", ""
+
+
+def load_model_env(model_key: str = "") -> list:
+    """Load model-related env files into os.environ without overriding it.
+
+    Returns the paths that were loaded.  This makes `sygnif`, `sygnif-py`,
+    `sygnif task run` and `sygnif auth` behave consistently.
+    """
+    if not model_key:
+        return []
+    loaded = []
+    cfg = load_config()
+    spec = cfg.get("models", {}).get(model_key, {})
+    key_env = str(spec.get("api_key_env") or "").strip()
+    for path in env_file_candidates(key_env, model_key):
+        data = load_env_file(path)
+        if not data:
+            continue
+        changed = False
+        for key, val in data.items():
+            if key not in os.environ:
+                os.environ[key] = val
+                changed = True
+        if changed:
+            loaded.append(path)
+    return loaded
+
+
 def load_config() -> dict:
     """Return the merged config (config.json overlaid by the per-user file)."""
     cfg = _read_json(CONFIG_PATH) or {}
@@ -135,7 +248,13 @@ def resolve_model(cfg: dict, name: str, strict: bool = True) -> dict:
     if spec is None:
         spec = dict(_FALLBACK_MODEL)
     key_env = spec.get("api_key_env")
-    spec["api_key"] = os.environ.get(key_env) if key_env else None
+    api_key = os.environ.get(key_env) if key_env else None
+    spec["api_key_source"] = "environment" if api_key else ""
+    if key_env and not api_key:
+        api_key, source = credential_from_file(key_env, name or "")
+        if api_key:
+            spec["api_key_source"] = source
+    spec["api_key"] = api_key
     spec.setdefault("id", _FALLBACK_MODEL["id"])
     spec.setdefault("base_url", _FALLBACK_MODEL["base_url"])
     spec.setdefault("context", 32768)
@@ -188,7 +307,10 @@ def model_status(cfg: dict, name: str) -> tuple[str, str]:
     if key_env:
         if os.environ.get(key_env):
             return "ready", "key present in $" + key_env
-        return "needs-key", "set $" + key_env
+        _value, source = credential_from_file(key_env, name)
+        if source:
+            return "ready", "key loaded from " + source
+        return "needs-key", "set $" + key_env + " or add it to ~/.sygnif/<model>.env"
     return "keyless", "local/keyless endpoint " + (spec.get("base_url") or "")
 
 
@@ -207,6 +329,7 @@ def model_card(cfg: dict, name: str) -> dict:
         "fallbacks": list(spec.get("fallbacks", []) or []),
         "state": state,
         "hint": hint,
+        "api_key_source": spec.get("api_key_source", ""),
     }
 
 

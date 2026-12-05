@@ -268,11 +268,15 @@ class ModelCompatibilityTests(unittest.TestCase):
             self.assertTrue(card["native_tools"])
             self.assertTrue(card["fallbacks"])
             self.assertGreater(card["context"], 0)
+        # Ergo is intentionally fallback-free: no silent model swap.
+        ergo = models.model_card(cfg, "ergo")
+        self.assertTrue(ergo["native_tools"])
+        self.assertEqual(ergo["fallbacks"], [])
         # The direct CLI models remain available even if not native.
         self.assertIn("claude", names)
         self.assertIn("fable", names)
-        # Default security preset uses a reach-first configured model.
-        self.assertEqual(cfg["presets"]["pentest"]["model"], "glm-5.4")
+        # Default security preset uses Ergo, the seat's configured default.
+        self.assertEqual(cfg["presets"]["pentest"]["model"], "ergo")
 
     def test_native_tool_payload_and_messages(self):
         import seat
